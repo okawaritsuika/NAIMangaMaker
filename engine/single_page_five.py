@@ -1,8 +1,9 @@
 import copy
+import math
 from PIL import Image
 from .forced_infill_delivery import payload, read, sha
 from .reference_metadata import read_alpha
-from .studio_render import _contains
+from .studio_render import _contains, RenderedMetadataError
 
 def verify_rendered(image_path, settings, request_path):
     expected = payload(settings)
@@ -11,9 +12,21 @@ def verify_rendered(image_path, settings, request_path):
         assert image.format == 'PNG' and image.size == (settings['width'], settings['height'])
     _, actual, carrier = read_alpha(image_path)
     normalized = copy.deepcopy(actual)
+    parameter_rounding = []
+    # Continuous generation settings can also be serialized at float32 precision.
+    # Keep seeds, steps, dimensions, flags and prompt text exact.
+    for field in ('scale', 'cfg_rescale', 'uncond_scale'):
+        if field not in expected['parameters']:
+            continue
+        requested, returned = expected['parameters'][field], normalized.get(field)
+        if (type(requested) not in (int, float) or type(returned) not in (int, float)
+                or not math.isfinite(requested) or not math.isfinite(returned)):
+            raise RenderedMetadataError(field)
+        if requested != returned and math.isclose(requested, returned, rel_tol=1e-7, abs_tol=1e-7):
+            parameter_rounding.append(dict(field=field, requested=requested, returned=returned))
+            normalized[field] = requested
     rounding = []
     # NAI stores the requested center coordinates at float32 precision.
-    # Tolerate only that measured coordinate rounding; all other fields stay exact.
     for field in ('v4_prompt', 'v4_negative_prompt'):
         wanted = expected['parameters'][field]['caption']['char_captions']
         observed = normalized[field]['caption']['char_captions']
@@ -30,6 +43,9 @@ def verify_rendered(image_path, settings, request_path):
     _contains(expected['input'], actual['prompt'], 'prompt')
     for key, value in expected['parameters'].items():
         field = 'uc' if key == 'negative_prompt' else key
+        if field not in normalized:
+            raise RenderedMetadataError(field, missing=True)
         _contains(value, normalized[field], field)
     return dict(image_sha256=sha(image_path), settings_verified=True, alpha_metadata=carrier,
-                coordinate_rounding=rounding, semantic_quality_verified=False)
+                coordinate_rounding=rounding, parameter_rounding=parameter_rounding,
+                semantic_quality_verified=False)

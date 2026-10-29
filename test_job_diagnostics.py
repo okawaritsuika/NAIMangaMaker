@@ -13,6 +13,7 @@ from engine.iterative_comic_server import App
 from engine.iterative_recovery import current_session
 from engine.job_diagnostics import diagnose, failure_message
 from engine.probe import generate
+from engine.studio_render import _contains
 from test_story_fixture import DemoWorkbench
 
 
@@ -27,6 +28,27 @@ class FailedWorkbench(DemoWorkbench):
 
 
 class JobDiagnostics(unittest.TestCase):
+    def test_render_metadata_diagnostics_copy_only_safe_root_fields(self):
+        for field, expected in (('cfg_rescale', 'cfg_rescale'),
+                                ('v4_prompt.caption.private_fixture_text', 'v4_prompt'),
+                                ('private_fixture_text.caption', None)):
+            with self.subTest(field=field):
+                try:
+                    _contains('private_fixture_value', 'different', field)
+                except ValueError as error:
+                    diagnostic = diagnose(dict(id='jfixture', kind='render', stage='image'), exc=error)
+                else:
+                    self.fail('Metadata mismatch must fail')
+                report = diagnostic['report']
+                self.assertEqual('validation', report['category'])
+                if expected:
+                    self.assertEqual(expected, report['render_metadata_field'])
+                else:
+                    self.assertNotIn('render_metadata_field', report)
+                serialized = json.dumps(report)
+                self.assertNotIn('private_fixture_text', serialized)
+                self.assertNotIn('private_fixture_value', serialized)
+
     def test_classification_and_safe_report(self):
         cases = [(HTTPError('https://example.test/?token=PRIVATE', code, 'PRIVATE', {}, None), 'http')
                  for code in (400, 401, 403, 429, 500, 503)]

@@ -227,6 +227,18 @@ def archive_failed_stage(workbench, job, *, automatic=False):
                 return
         except (ValueError, OSError, KeyError, TypeError):
             pass
+    # A metadata validation fix can also recover a failed image without resending it.
+    if stage == 'image' and job.get('kind') in ('render', 'studio_render'):
+        import zlib
+        from .image_color import monochrome
+        from .single_page_five import verify_rendered
+        try:
+            settings = read(folder / 'settings.json')
+            image = folder / ('api.png' if monochrome(settings) else 'page.png')
+            verify_rendered(image, settings, folder / 'request.json')
+            return
+        except (ValueError, OSError, KeyError, TypeError, AssertionError, EOFError, zlib.error):
+            pass
     # A process interruption after receiving a complete response needs no new request.
     if job['status'] == 'interrupted':
         if stage == 'image' and (folder / 'page.png').exists():

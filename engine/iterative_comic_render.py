@@ -337,6 +337,8 @@ def render_page(project, page, folder, api_key, progress=None, *, anlas_confirme
             reused=reused, composited=False, **verified)
     if image_path.exists() or (monochrome(settings) and (folder/'api.png').exists()):
         verified = finish(folder,settings,request_path) if monochrome(settings) else verify_rendered(image_path, settings, request_path)
+        save(attempt, dict(status='complete', original_png_bytes_preserved=True,
+                           reused_existing_image=True, **verified))
         if progress:
             progress('기존 페이지 원본과 생성 설정을 확인했습니다.')
         return result(True, verified)

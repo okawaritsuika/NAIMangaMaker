@@ -6,6 +6,7 @@ from urllib.error import URLError
 
 from app_version import VERSION
 from .prompt_management import STAGES
+from .studio_render import RenderedMetadataError
 
 
 def identifier(value, fallback='unknown'):
@@ -55,6 +56,8 @@ def diagnose(job, folder=None, exc=None):
         category, summary, action = 'file', '작업에 필요한 파일을 찾지 못했어요.', '파일이 이동·삭제되었는지 확인하고 문의용 정보를 전달해 주세요.'
     elif error_type in ('PermissionError', 'OSError'):
         category, summary, action = 'file', '파일을 읽거나 저장하지 못했어요.', '저장 공간과 폴더 접근 권한을 확인해 주세요.'
+    elif isinstance(exc, RenderedMetadataError):
+        category, summary, action = 'validation', '받은 이미지의 생성 설정을 확인하는 중 차이가 발견됐어요.', '원본 이미지는 보존했어요. 문의용 정보를 복사해 전달해 주세요.'
     elif error_type == 'ValueError':
         category, summary, action = 'validation', '요청 또는 생성 결과가 해당 단계의 조건을 충족하지 못했어요.', '아래 오류 안내와 받은 원문을 확인해 주세요.'
     elif error_type == 'InterruptedError':
@@ -84,6 +87,13 @@ def diagnose(job, folder=None, exc=None):
                   automatic_retries=job.get('automatic_retries', 0) if type(job.get('automatic_retries', 0)) is int else 0)
     if isinstance(exc, json.JSONDecodeError):
         report['json_position'] = dict(line=exc.lineno, column=exc.colno, character=exc.pos)
+    if isinstance(exc, RenderedMetadataError):
+        # Only known setting names are shareable; never copy values or prompt text.
+        field = exc.field.split('.')[0]
+        if field in {'prompt', 'uc', 'width', 'height', 'steps', 'scale', 'cfg_rescale',
+                     'seed', 'n_samples', 'sampler', 'noise_schedule', 'uncond_scale',
+                     'legacy_v3_extend', 'v4_prompt', 'v4_negative_prompt'}:
+            report['render_metadata_field'] = field
     for key in ('model', 'requested_model'):
         if result.get(key) in ('glm-4-6', 'xialong-v1'):
             report[key] = result[key]
