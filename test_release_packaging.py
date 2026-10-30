@@ -2,10 +2,33 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
-from release_packaging import ROOT, resource_args
+from unittest.mock import patch
+import release_packaging
+from release_packaging import ROOT, resource_args, ssl_resource_args
 
 
 class ReleasePackaging(unittest.TestCase):
+    def test_required_ssl_policy_is_bundled_next_to_module_and_missing_file_stops_build(self):
+        class PolicyContext:
+            def __new__(cls):
+                return 'codex-rejected-cas.pem'
+        with tempfile.TemporaryDirectory() as directory:
+            module = Path(directory) / 'ssl.py'
+            policy = module.with_name('codex-rejected-cas.pem')
+            with patch.object(release_packaging.ssl, '__file__', str(module)), \
+                 patch.object(release_packaging.ssl, 'SSLContext', PolicyContext):
+                with self.assertRaisesRegex(ValueError, 'Missing SSL runtime policy'):
+                    ssl_resource_args()
+                policy.write_bytes(b'policy fixture')
+                self.assertEqual(ssl_resource_args(), ['--add-data', str(policy) + ';.'])
+
+    def test_standard_python_does_not_require_runtime_specific_policy(self):
+        class StandardContext:
+            def __new__(cls):
+                return None
+        with patch.object(release_packaging.ssl, 'SSLContext', StandardContext):
+            self.assertEqual(ssl_resource_args(), [])
+
     def test_reviewed_resources_exist_and_only_public_data_is_listed(self):
         args = resource_args()
         names = json.loads((ROOT / 'release_resources.json').read_text(encoding='utf-8'))['files']

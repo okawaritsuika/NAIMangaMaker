@@ -362,6 +362,10 @@ if __name__ == '__main__':
         try:updater.apply_update(sys.argv[sys.argv.index('--apply-update')+1])
         except Exception as error:
             c.windll.user32.MessageBoxW(None,str(error)+'\n기존 EXE 또는 .previous.exe로 다시 실행할 수 있습니다.','NAIMangaMaker 업데이트',0x10)
+    elif '--network-diagnostics' in sys.argv:
+        from network_diagnostics import run
+        output = Path(sys.argv[sys.argv.index('--network-diagnostics') + 1])
+        raise SystemExit(run(output, online='--online' in sys.argv))
     elif '--diagnostics' in sys.argv:
         output=Path(sys.argv[sys.argv.index('--diagnostics')+1])
         try:
