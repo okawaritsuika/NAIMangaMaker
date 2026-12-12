@@ -28,12 +28,14 @@ class ContextBudgetRecoveryTests(unittest.TestCase):
     def seed(self, *, custom=False, legacy=False, budgeted=False, status=400, error='too much context'):
         if custom:
             self.configure('Pinned')
-        with patch('engine.context_budget.fit_request', side_effect=self.compact if budgeted else
-                   lambda _w, _f, _s, request: copy.deepcopy(request)):
-            accepted = prompt_management.prepare_request(self.workbench, self.folder, self.stage, self.base)
-        save(self.folder / (self.stage + '_request.json'), accepted)
         if legacy:
-            (self.folder / (self.stage + '_prompt_profile.json')).unlink()
+            # Legacy requests predate both the profile and the new default guidance.
+            accepted = copy.deepcopy(self.base)
+        else:
+            with patch('engine.context_budget.fit_request', side_effect=self.compact if budgeted else
+                       lambda _w, _f, _s, request: copy.deepcopy(request)):
+                accepted = prompt_management.prepare_request(self.workbench, self.folder, self.stage, self.base)
+        save(self.folder / (self.stage + '_request.json'), accepted)
         target = self.folder / self.stage
         save(target / 'result.json', dict(http_status=status, finish_reason='stop' if status == 200 else None))
         save(target / 'request.json', accepted)
@@ -116,6 +118,48 @@ class ContextBudgetRecoveryTests(unittest.TestCase):
         self.assertEqual(previous_story, (self.folder / 'story_request.json').read_bytes())
         with patch('engine.context_budget.fit_request', side_effect=AssertionError('Completed request must stay exact')):
             self.assertEqual(fitted, prompt_management.prepare_request(self.workbench, self.folder, self.stage, self.base))
+
+    def test_director_retry_uses_pinned_story_before_requesting_more_memory(self):
+        from engine.context_budget import request_bytes
+        panels = [dict(id=f'c{i:012x}', actor='actor1', description='The garden gate opens. ' * 10,
+                       background='The garden', dialogues=[]) for i in range(10)]
+        notes = [dict(action='expand', count=1, intent='story', dialogue='auto',
+                      instruction=f'Show the next visible change {i}.', reason_en='A reason. ' * 35,
+                      editorial=dict(camera_goal='Show the gate. ' * 70)) for i in range(8)]
+        context = dict(initial_brief='Keep the gate open. ' * 75, accepted_story=panels,
+                       recent_panels=[dict(p, visual_states={'actor1': {'pose': 'Standing. ' * 80}})
+                                      for p in panels[-8:]],
+                       current_page=panels[-4:], last_completed_page=panels[-8:-4],
+                       last_decisions=notes, current_page_slots=1, closing_required=True)
+        self.task = 'Plan from these facts.\nContext:\n' + json.dumps(context)
+        self.base['messages'][-1]['content'] = self.task
+        snapshot = self.folder / 'director_prompt_profile.json'
+        with patch('engine.context_budget.fit_request', side_effect=ValueError('old budget exhausted')):
+            with self.assertRaisesRegex(ValueError, 'old budget exhausted'):
+                prompt_management.prepare_request(self.workbench, self.folder, self.stage, self.base)
+        pinned = read(snapshot)
+        self.assertGreater(request_bytes(pinned['request']), 28672)
+        self.assertFalse((self.folder / 'director_request.json').exists())
+        self.configure('Must not replace the pinned profile')
+
+        def reply(request_path, output_path, *_args, **_kwargs):
+            self.assertEqual('director_request.json', request_path.name)
+            save(output_path / 'result.json', dict(http_status=200, finish_reason='stop'))
+            (output_path / 'story.txt').write_text('{"ok":true}', encoding='utf-8')
+
+        with patch('engine.iterative_comic.generate', side_effect=reply) as send:
+            self.assertEqual({'ok': True}, self.workbench.call(self.folder, self.stage, self.task))
+            self.assertEqual(1, send.call_count)
+        fitted = read(self.folder / 'director_request.json')
+        self.assertLessEqual(request_bytes(fitted), 28672)
+        self.assertEqual(self.base, read(snapshot)['base_request'])
+        self.assertEqual(pinned['request']['messages'][0], fitted['messages'][0])
+        value = json.loads(fitted['messages'][-1]['content'].split('Context:\n', 1)[1])
+        saved_notes = value.pop('last_decisions')
+        self.assertEqual(notes[-2:], saved_notes[-2:])
+        self.assertNotIn('editorial', saved_notes[0])
+        self.assertEqual([d['instruction'] for d in notes], [d['instruction'] for d in saved_notes])
+        self.assertEqual({k: v for k, v in context.items() if k != 'last_decisions'}, value)
 
     def test_legacy_request_is_pinned_before_summary_failure_and_resumes(self):
         accepted = self.seed(legacy=True)

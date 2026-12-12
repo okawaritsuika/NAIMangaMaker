@@ -1,0 +1,284 @@
+// node tests/test_character_references.js
+// Pass --browser for full offline integration with Playwright and local Chromium.
+'use strict';
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const {references,summary,versions} = require('../web/character_references');
+const ref = {id:'a'.repeat(64),type:'character',enabled:true};
+const metadata = [ref,{...ref,type:'character_style'},{...ref,type:'style'},{...ref,type:'outfit',enabled:false}];
+const raw = [...metadata.map(row=>({...row,image:'do not persist',strength:1})),ref,{id:'../',type:'style'}];
+const clean = references(raw);
+assert.deepEqual(clean,metadata);
+for(const strength of [0,0.01,0.65,1.45,5])assert.deepEqual(references([{...ref,strength}]),[{...ref,strength}]);
+for(const strength of [null,NaN,-1,6,'5'])assert.deepEqual(references([{...ref,strength}]),[ref]);
+clean[0].enabled=false;
+assert.equal(raw[0].enabled,true);
+assert.equal(summary([]),'');
+assert.equal(summary(metadata),'참조 3/4장 · 캐릭터, 캐릭터 + 스타일, 스타일');
+assert.match(summary([metadata[3]]),/사용 안 함/);
+console.log('OK reference metadata and summary');
+
+const pid = 'p0123456789ab';
+const root = '/files/'+pid+'/pages/test/';
+const pages = [
+  {image_url:root+'1.png',renders:[
+    {image_url:root+'1.png',status:'rendered',verified:true},
+    {image_url:root+'2.webp',status:'rendered'},
+    {image_url:root+'3.png',status:'rendered',verified:false},
+    {image_url:root+'4.png',status:'failed'}
+  ]},
+  {image_url:root+'5.png'},
+  {image_url:root+'../other.png'},
+  {image_url:root+'%2e%2e/other.png'},
+  {image_url:'https://example.invalid/other.png'},
+  {image_url:'/files/pffffffffffff/test.png'}
+];
+assert.deepEqual(versions(pid,pages).map(item=>item.src),[root+'1.png',root+'2.webp',root+'5.png']);
+console.log('OK local image versions');
+
+async function browserTest(){
+ const {chromium}=require('playwright');
+ const web=name=>fs.readFileSync(path.join(__dirname,'..','web',name));
+ const browser=await chromium.launch({headless:true,executablePath:process.env.CHROMIUM_PATH});
+ try{
+  const p=await browser.newPage({serviceWorkers:'block',offline:true,viewport:{width:1420,height:920}});
+  p.setDefaultTimeout(5000);
+  const errors=[];
+  p.on('pageerror',e=>{console.error(e);errors.push(e.message)});
+  let confirm=true;
+  p.on('dialog',e=>{return confirm?e.accept():e.dismiss()});
+  const image=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZkAAAAASUVORK5CYII=','base64');
+  const file={name:'ref.png',mimeType:'image/png',buffer:image};
+  const id='paaaabbbbcccc',actor={name:'영희',personality:'성격',appearance:'외형',gender:'girl',references:[{id:'a'.repeat(64),type:'outfit',enabled:false}]};
+  const project={id,title:'테스트',characters_ko:[{...actor,id:'actor7'}],pages:[{image_url:'/files/'+id+'/test/page.png'}],panels:[]};
+  let upload=0,draft={},presets=[{...actor,id:'ch000111222333',aliases:[],updated:'2026-12-12'}];
+  const log=[];
+  await p.route('**/*',async r=>{
+    const req=r.request(),url=new URL(req.url()),path=url.pathname;
+    if(url.origin!=='http://fixture.invalid')return r.abort();
+    if(path==='/'||path==='/characters')return r.fulfill({contentType:'text/html; charset=utf-8',body:web((path==='/'?'index':'characters')+'.html')});
+    if(/^\/[\w-]+\.js$/.test(path))return r.fulfill({contentType:'text/javascript; charset=utf-8',body:web(path.slice(1))});
+    if(path.startsWith('/api/character-references/')||path.startsWith('/files/'))return r.fulfill({contentType:'image/png',body:image});
+    const value=req.postDataJSON?.();
+    if(req.method()==='POST')log.push([path,value]);
+    let json;
+    switch(path){
+      case '/api/story/jobs':json={jobs:[]};break;
+      case '/api/story/start':json={run_id:'s0123456789ab'};break;
+      case '/api/story/starts/s0123456789ab':json={id:'s0123456789ab',status:'complete',target_panels:2,progress:{panels:2}};break;
+      case '/api/story/auto':json={run_id:'a0123456789ab'};break;
+      case '/api/story/auto/a0123456789ab':json={id:'a0123456789ab',status:'complete',progress:{pages:3,target_pages:3}};break;
+      case '/api/keys':json={keys:[],roles:{}};break;
+      case '/api/tags':json={items:[]};break;
+      case '/api/workspace':json={draft,projects:[]};break;
+      case '/api/workspace/draft':json=draft=value;break;
+      case '/api/characters':if(req.method()==='POST'){const character={...value,id:value.id||'ch333222111000',updated:'2026-12-12'};presets=[character,...presets.filter(p=>p.id!==character.id)];json={character,characters:presets};}else json={characters:presets};break;
+      case '/api/character-references':json={id:(++upload).toString(16).repeat(64)};break;
+      case '/api/library':json={projects:[{id,title:'테스트',rendered_count:1}]};break;
+      case '/api/story/projects/'+id:json=project;break;
+      default:errors.push('unhandled '+path); return r.fulfill({status:404,json:{error:'unsupported'}});
+    }
+    await r.fulfill({json});
+  });
+  const story=p.locator('#storyActors'),card=story.locator('.actor-fold').first(),rows=card.locator('.nai-ref-row'),btn=(scope,name)=>scope.getByRole('button',{name,exact:true});
+  const assertDraft=async expected=>{await p.waitForFunction(()=>[...document.getElementById('storyActors').children].every(row=>!row.references.isBusy())&&document.getElementById('draftStatus').textContent==='설정이 자동 저장됩니다.');assert.deepEqual(draft.characters?.map(a=>a.references.length),expected)};
+  await p.goto('http://fixture.invalid/');
+  await p.locator('#resetStory:enabled').waitFor();
+  const version=p.getByLabel('프롬프트 버전',{exact:true});
+  assert.equal(await version.inputValue(),'v2');
+  await p.fill('#storySeed','테스트');
+  await p.click('#storySubmit');await p.locator('#storySubmit:enabled').waitFor();
+  assert.equal(log.find(([path])=>path==='/api/story/start')[1].generation_options.prompt_version,'v2');
+  await version.selectOption('v1');
+  await p.click('#addActor');
+  await btn(card,'＋ NAI 참조 이미지').click();
+  await card.locator('input[type=file]').setInputFiles([file,file]);
+  await rows.nth(1).waitFor();
+  await assertDraft([2]);
+  await rows.first().locator('select').selectOption('character_style');
+  await rows.last().locator('input[type=checkbox]').uncheck();
+  const level=row=>row.locator('input[type=number]');
+  const slider=row=>row.locator('input[type=range]');
+  const strength=async(row,value)=>{await level(row).fill(value);await level(row).press('Enter')};
+  assert.equal(await level(rows.first()).inputValue(),'1.00');
+  assert.equal(await slider(rows.first()).inputValue(),'100');
+  await slider(rows.first()).press('End');
+  assert.equal(await level(rows.first()).inputValue(),'5.00');
+  await slider(rows.first()).press('Home');
+  assert.equal(await level(rows.first()).inputValue(),'0.00');
+  assert.match(await card.innerText(),/강도 0/);
+  await strength(rows.first(),'0.75');
+  await strength(rows.last(),'1.42');
+  await strength(rows.last(),'6');
+  assert.equal(await level(rows.last()).inputValue(),'1.42');
+  await assertDraft([2]);
+  assert.equal(draft.characters[0].references[0].strength,0.75);
+  assert.equal(draft.characters[0].references[1].strength,1.42);
+  const first=draft.characters[0],old=JSON.parse(JSON.stringify(first));
+  assert.match(await card.locator('.actor-summary').textContent(),/참조 1\/2장/);
+  assert.equal(first.references[0].type,'character_style');
+  assert.equal(first.references[1].enabled,false);
+  await btn(rows.first(),'참조 삭제').click();
+  await assertDraft([1]);
+  await btn(card,'실행 취소').click();
+  await assertDraft([2]);
+  assert.deepEqual(first,old);
+  assert.deepEqual(draft.characters,[first]);
+  const replace=()=>btn(rows.last(),'교체').click();
+  const cancelReplace=btn(card,'교체 취소');
+  await replace();
+  await cancelReplace.click();
+  await replace();await p.keyboard.press('Escape');
+  await cancelReplace.waitFor({state:'hidden'});
+  await replace();await card.locator('input[type=file]').dispatchEvent('cancel');
+  await cancelReplace.waitFor({state:'hidden'});
+  await replace();await btn(card,'캐릭터 보관함').click();
+  await btn(p.locator('.nai-picker'),'취소').click();
+  await cancelReplace.waitFor({state:'hidden'});
+  assert.deepEqual(draft.characters,[first]);
+  await btn(rows.last(),'교체').click();
+  await card.locator('input[type=file]').setInputFiles(file);
+  await assertDraft([2]);
+  assert.equal(draft.characters[0].references[1].enabled,false);
+  assert.equal(draft.characters[0].references[1].id,'3'.repeat(64));
+  assert.equal(draft.characters[0].references[1].strength,1.42);
+  await btn(card,'실행 취소').click();
+  await assertDraft([2]);assert.deepEqual(draft.characters,[first]);
+  await p.fill('#storySeed','테스트');await p.check('#storyAuto');await p.check('#storyImages');
+  await p.click('#storySubmit');
+  const warning=p.locator('dialog[open]');
+  await warning.waitFor();
+  assert.match(await warning.innerText(),/20 Anlas/);
+  await btn(warning,'취소 · 설정 바꾸기').click();
+  assert.ok(!log.some(([path])=>path==='/api/story/auto'));
+  await p.click('#storySubmit');
+  await btn(warning,'이번 자동 완성 승인 후 시작').click();
+  await p.locator('#storySubmit:enabled').waitFor();
+  const started=log.filter(([path])=>path==='/api/story/auto');
+  assert.equal(started.length,1);
+  assert.deepEqual(started[0][1].reference_approval,{max_pages:4,max_anlas:20,unit:5});
+  assert.equal(started[0][1].brief.reference_approval,undefined);
+  assert.equal(started[0][1].generation_options.prompt_version,'v1');
+  assert.equal(started[0][1].brief.generation_options.prompt_version,'v1');
+  assert.equal(draft.storyPromptVersion,'v1');
+  assert.equal(started[0][1].brief.characters[0].references[0].strength,0.75);
+  assert.equal(await warning.count(),0);
+  await p.uncheck('#storyAuto');
+  await p.click('#addActor');
+  const second=story.locator('.actor-fold').last();
+  await second.locator('[data-field=name]').fill('영희');
+  await p.locator('.character-library-load:visible').first().click();
+  await assertDraft([2,1]);
+  const snapshots=JSON.parse(JSON.stringify(draft.characters));
+  await btn(card,'인물 삭제').click();
+  await assertDraft([1]);assert.deepEqual(draft.characters,[snapshots[1]]);
+  await p.click('#undoActor');await assertDraft([2,1]);
+  assert.deepEqual(draft.characters,snapshots);
+  await p.reload();
+  await p.locator('#resetStory:enabled').waitFor();
+  assert.equal(await version.inputValue(),'v1');
+  assert.equal(await rows.count(),2);
+  assert.equal(await second.locator('.nai-ref-row').count(),1);
+  await card.locator('summary').click();
+  assert.equal(await level(rows.first()).inputValue(),'0.75');
+  assert.equal(await rows.first().locator('select').inputValue(),'character_style');
+  await btn(card,'＋ NAI 참조 이미지').click();
+  await btn(card,'캐릭터 보관함').click();
+  await p.locator('.nai-choices button').first().click();await assertDraft([3,1]);
+  await btn(card,'＋ NAI 참조 이미지').click();
+  await btn(card,'기존 생성 결과').click();
+  await p.locator('.nai-picker .nai-apply:enabled').click();
+  await assertDraft([4,1]);
+  console.log('gallery ok');
+
+  assert.equal(await card.evaluate(c=>c.clientWidth>=c.scrollWidth),true);
+  const paste=async(scope,type)=>scope.evaluate((el,type)=>{
+   const data=new DataTransfer();data.items.add(new File(['mock'],'drop.png',{type:'image/png'}));
+   el.dispatchEvent(type==='paste'?new ClipboardEvent(type,{clipboardData:data,bubbles:true,cancelable:true}):new DragEvent(type,{dataTransfer:data,bubbles:true,cancelable:true}));
+  },type);
+  await paste(card,'paste');await assertDraft([5,1]);
+  await paste(card,'drop');await assertDraft([6,1]);
+  await card.locator('[data-field=name]').fill('민수');
+  await btn(card,'캐릭터 보관함에도 저장').click();
+  await card.getByText('보관함에 저장했어요.').waitFor();
+  assert.equal(presets[0].name,'민수');
+  assert.equal(presets[0].references.length,6);
+  confirm=false;
+  await card.locator('[data-field=name]').fill('영희');await p.locator('.character-library-load:visible').first().click();
+  await assertDraft([6,1]);confirm=true;
+  await card.locator('[data-field=name]').fill('영희');await p.locator('.character-library-load:visible').first().click();
+  await assertDraft([1,1]);
+  await btn(rows.first(),'참조 삭제').click();
+  await assertDraft([0,1]);
+  await p.reload();await p.locator('#resetStory:enabled').waitFor();
+  assert.equal(await rows.count(),0);
+  await p.evaluate(project=>window.updateCurrentStorySettings(project),project);
+  const current=p.locator('#currentActors');
+  const currentVersion=p.locator('#currentPromptVersion');
+  assert.equal(await currentVersion.textContent(),'V2 · 새 프롬프트');
+  assert.equal(await version.inputValue(),'v1');
+  await current.locator('summary').first().click();
+  const readyToQuote=()=>p.evaluate(id=>window.ensureReferenceSettingsSaved(id),id);
+  assert.equal(await readyToQuote(),true);
+  await strength(current,'2.35');
+  assert.equal(await readyToQuote(),false);
+  await p.click('#resetCurrentSettings');
+  assert.equal(await readyToQuote(),true);
+  await btn(current,'참조 삭제').click();
+  assert.equal(await p.evaluate(id=>window.ImageCostUI.confirm({project_id:id,page_id:'test',payload:{}}),id),false);
+  const cp=async()=>p.evaluate(id=>JSON.parse(localStorage.getItem('naimanga-current-settings-'+id)),id);
+  assert.deepEqual((await cp()).characters[0].references,[]);
+  await p.evaluate(project=>window.updateCurrentStorySettings(project),project);
+  assert.equal(await current.locator('.nai-ref-row').count(),0);
+  await btn(current,'실행 취소').click();
+  assert.deepEqual((await cp()).characters[0].references,actor.references);
+  await p.click('#resetCurrentSettings');
+  assert.equal(await cp(),null);
+  await btn(current,'참조 삭제').click();
+  await p.reload();await p.locator('#resetStory:enabled').waitFor();
+  await p.evaluate(project=>window.updateCurrentStorySettings(project),project);
+  assert.equal(await current.locator('.nai-ref-row').count(),0);
+  const v1Project={...project,generation_options:{prompt_version:'v1',translation_mode:'full'}};
+  await p.evaluate(project=>{
+    const key='naimanga-current-settings-'+project.id,d=JSON.parse(localStorage.getItem(key));
+    d.generation_options.prompt_version='v2';
+    localStorage.setItem(key,JSON.stringify(d));
+    window.updateCurrentStorySettings(project);
+  },v1Project);
+  assert.equal(await currentVersion.textContent(),'V1 · 기존 프롬프트');
+  await p.selectOption('#currentTranslation','dialogue');
+  assert.equal((await cp()).generation_options.prompt_version,'v1');
+  await p.click('#resetStory');
+  assert.equal(await version.inputValue(),'v2');
+  assert.equal(await currentVersion.textContent(),'V1 · 기존 프롬프트');
+  console.log('prompt version ok');
+  console.log('current ok');
+  await p.goto('http://fixture.invalid/characters');
+  await p.locator('.character-card').first().click();
+  await p.locator('.nai-ref-row').first().waitFor();
+  assert.equal(await p.locator('.nai-ref-row').count(),6);
+  assert.equal(await level(p.locator('.nai-ref-row').first()).inputValue(),'0.75');
+  await strength(p.locator('.nai-ref-row').nth(1),'2.12');
+  await p.locator('.nai-ref-row').nth(1).locator('select').selectOption('style');
+  await btn(p.locator('.nai-ref-row').first(),'참조 삭제').click();
+  await p.reload();await p.locator('#saveButton:enabled').waitFor();
+  assert.equal(await p.locator('.nai-ref-row').count(),5);
+  await p.locator('.nai-refs input[type=file]').setInputFiles(file);
+  await p.locator('.nai-ref-row').nth(5).waitFor();
+  await p.click('#saveButton');await p.locator('#saveButton:enabled').waitFor();
+  assert.equal(presets[0].references.length,6);
+  assert.equal(presets[0].references[0].strength,2.12);
+  assert.equal(presets[0].references[0].type,'style');
+  for(let i=0;i<6;i++)await btn(p.locator('.nai-ref-row').first(),'참조 삭제').click();
+  await p.click('#saveButton');await p.locator('#saveButton:enabled').waitFor();
+  assert.equal(presets[0].references.length,0);
+  await p.reload();await p.locator('#saveButton:enabled').waitFor();
+  assert.equal(await p.locator('.nai-ref-row').count(),0);
+  console.log('library ok');
+
+  assert.ok(log.every(([path,payload])=>path==='/api/character-references'?Object.keys(payload).join()==='image':!JSON.stringify(payload).includes('data:image/')));
+  assert.deepEqual(errors,[]);console.log('OK browser');
+ } finally {await browser.close()}
+}
+if (process.argv.includes('--browser')) browserTest().catch(e=>{console.error(e);process.exitCode=1});

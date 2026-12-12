@@ -2,7 +2,23 @@
 const $=id=>document.getElementById(id),el=(tag,cls,text)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const state={project:null,anchor:null,selected:new Set(),open:new Set(),busy:false},intents={story:'이야기 진행',dialogue:'대화',action:'행동 연결',emphasis:'다른 각도로 강조'};
 let externalBusy=false,currentJob=null,pollTimer=null,clearKeys=[],batch=null;
-const storageGet=k=>localStorage.getItem('naimanga-'+k),storageSet=(k,v)=>localStorage.setItem('naimanga-'+k,v),storageRemove=k=>localStorage.removeItem('naimanga-'+k);
+const memoryDrafts=new Map();
+function storageGet(key){return memoryDrafts.has(key)?memoryDrafts.get(key):localStorage.getItem('naimanga-'+key)}
+function storageSet(key,value){
+ try{localStorage.setItem('naimanga-'+key,value);memoryDrafts.delete(key)}
+ catch{
+  // Keep tracking accepted jobs in this tab even when the browser refuses persistent storage.
+  memoryDrafts.set(key,value);
+  if(!$('draftStorageWarning')&&$('middleMessage')){
+   const warning=el('p','form-hint','브라우저 저장 공간을 사용할 수 없어 일부 초안은 이 탭에만 유지됩니다. 진행 중인 작업은 작업 기록에서 확인할 수 있습니다.');
+   warning.id='draftStorageWarning';$('middleMessage').after(warning);
+  }
+ }
+}
+function storageRemove(key){
+ try{localStorage.removeItem('naimanga-'+key);memoryDrafts.delete(key)}
+ catch{memoryDrafts.set(key,null)}
+}
 const projectPath=()=>'/api/story/projects/'+state.project.id,isBusy=()=>state.busy||externalBusy;
 function notify(message){document.dispatchEvent(new CustomEvent('job-message',{detail:message}));$('middleMessage').textContent=message;if($('batchStatus'))$('batchStatus').textContent=message}
 function updateControls(){document.querySelectorAll('#expandDialog [data-mutating],#pagePreview [data-mutating],#storyOutput [data-mutating],#composeSelected,#storyList input[type=checkbox],#storyList input[type=radio]').forEach(n=>n.disabled=isBusy()||n.dataset.retryable==='no');if($('generateAll'))$('generateAll').disabled=isBusy()||!state.project?.pages.some(p=>!p.image_url||p.stale);updateSelectionRemote();document.dispatchEvent(new CustomEvent('middle-busy',{detail:state.busy}))}
@@ -49,23 +65,119 @@ function updateAnchor(){document.querySelectorAll('[data-panel-anchor]').forEach
 function saveSelection(){if(state.project)writeDraft('selection-'+state.project.id,{anchor:state.anchor,selected:[...state.selected]})}
 function renderGroups(){const p=state.project,list=$('storyList');list.replaceChildren();const used=new Set();for(const [i,page] of p.pages.entries()){const key='page-group-'+p.id+'-'+page.id,group=el('details','page-group');group.open=state.open.has(key);const title=el('summary','',(i+1)+'페이지 · '+page.panel_ids.length+'컷');group.append(title);for(const id of page.panel_ids){const index=p.panels.findIndex(n=>n.id===id);if(index<0)continue;used.add(id);group.append(panelCard(p.panels[index],index))}group.addEventListener('toggle',()=>{if(group.open)state.open.add(key);else state.open.delete(key)});list.append(group)}const remaining=p.panels.map((panel,index)=>({panel,index})).filter(n=>!used.has(n.panel.id));if(remaining.length){list.append(el('h3','unassigned-title','아직 페이지에 담지 않은 컷'));for(const n of remaining)list.append(panelCard(n.panel,n.index))}}
 function renderProject(){if(!state.project)return;const p=state.project;$('middleTitle').textContent=p.title||'나의 이야기';$('metrics').textContent=p.panels.length+'컷 · '+p.pages.length+'페이지';$('completionStatus').textContent=p.completed?'✓ 완료':'작업 중';$('completionStatus').className=p.completed?'badge':'small';$('toggleCompletion').textContent=p.completed?'작업 중으로 변경':'완료로 표시';$('savedSeed').textContent='시작 : '+(p.seed_ko||'');$('savedDirection').textContent='방향 : '+(p.direction_ko||'');$('savedPlace').textContent=p.place_ko?'장소 : '+p.place_ko:'';renderGroups();renderPages();updateControls();updateAnchor();updateSelection();document.dispatchEvent(new Event('project-render'))}
-function render(p){window.updateCurrentStorySettings?.(p);window.InlineReader?.update(p);const changed=state.project?.id!==p.id;state.project=p;if(changed){const saved=readDraft('selection-'+p.id)||{};state.selected=new Set(saved.selected||[]);state.anchor=saved.anchor||p.panels[0]?.id}const ids=new Set(p.panels.map(n=>n.id));state.selected=new Set([...state.selected].filter(id=>ids.has(id)));if(!ids.has(state.anchor))state.anchor=p.panels[0]?.id;const host=$('storyOutput');if(!$('storyList'))host.innerHTML=`<div class="stage-header"><h2 id="middleTitle" class="story-title"></h2><span id="metrics" class="metrics"></span></div><div class="actions-wrap"><span id="completionStatus" role="status"></span><button id="toggleCompletion" type="button" data-mutating>완료로 표시</button></div><details class="story-settings"><summary>이야기의 시작과 방향 보기</summary><p id="savedSeed"></p><p id="savedDirection"></p><p id="savedPlace"></p></details><div class="selectionbar"><div class="row"><button id="clearSelectionButton" type="button">선택 해제</button><button id="composeSelected" type="button">페이지 추가</button></div></div><div class="actions-wrap"><select id="selectedLayout" aria-label="컷 분배"><option value="auto">이야기에 맞춰 자동</option><option value="top">위쪽 큰 컷</option><option value="middle">가운데 큰 컷</option><option value="bottom">아래쪽 큰 컷</option></select></div><p id="middleMessage" role="status"></p><div id="middleJobActions" hidden><button id="middleRetry">실패 단계 재시도</button><button id="middleRestart">이 작업 처음부터</button><button id="middleRaw">받은 원문 확인</button></div><pre id="middleRawText" hidden></pre><div id="storyList" class="story-list"></div>`;
+function render(p){window.updateCurrentStorySettings?.(p);window.InlineReader?.update(p);const changed=state.project?.id!==p.id;state.project=p;if(changed){
+ clearTimeout(pollTimer);currentJob=null;clearKeys=[];batch=null;state.busy=false;
+ if($('middleJobActions')){
+  $('middleJobActions').hidden=true;$('middleRawText').hidden=true;
+  $('middleRawText').textContent='';$('middleMessage').textContent='';
+  if($('batchStatus'))$('batchStatus').textContent='';
+ }
+ const saved=readDraft('selection-'+p.id)||{};state.selected=new Set(saved.selected||[]);state.anchor=saved.anchor||p.panels[0]?.id}const ids=new Set(p.panels.map(n=>n.id));state.selected=new Set([...state.selected].filter(id=>ids.has(id)));if(!ids.has(state.anchor))state.anchor=p.panels[0]?.id;const host=$('storyOutput');if(!$('storyList'))host.innerHTML=`<div class="stage-header"><h2 id="middleTitle" class="story-title"></h2><span id="metrics" class="metrics"></span></div><div class="actions-wrap"><span id="completionStatus" role="status"></span><button id="toggleCompletion" type="button" data-mutating>완료로 표시</button></div><details class="story-settings"><summary>이야기의 시작과 방향 보기</summary><p id="savedSeed"></p><p id="savedDirection"></p><p id="savedPlace"></p></details><div class="selectionbar"><div class="row"><button id="clearSelectionButton" type="button">선택 해제</button><button id="composeSelected" type="button">페이지 추가</button></div></div><div class="actions-wrap"><select id="selectedLayout" aria-label="컷 분배"><option value="auto">이야기에 맞춰 자동</option><option value="top">위쪽 큰 컷</option><option value="middle">가운데 큰 컷</option><option value="bottom">아래쪽 큰 컷</option></select></div><p id="middleMessage" role="status"></p><div id="middleJobActions" hidden><button id="middleRetry">실패 단계 재시도</button><button id="middleRestart">이 작업 처음부터</button><button id="middleRaw">받은 원문 확인</button></div><pre id="middleRawText" hidden></pre><div id="storyList" class="story-list"></div>`;
 $('toggleCompletion').onclick=()=>{if(isBusy()||!state.project)return;const completed=!state.project.completed;return mutate(projectPath()+'/completion',{completed},completed?'만화를 완료로 표시했습니다. 만화 일람에서도 완료 표시를 확인할 수 있습니다.':'만화를 작업 중으로 변경했습니다.')};
 $('clearSelectionButton').onclick=()=>{state.selected.clear();updateSelection()};$('composeSelected').onclick=composeSelection;$('selectedLayout').onchange=updateSelectionRemote;
-$('middleRetry').onclick=()=>retry(false);$('middleRestart').onclick=()=>retry(true);$('middleRaw').onclick=async()=>{try{const r=await api('/api/story/jobs/'+currentJob.id+'/response');$('middleRawText').hidden=false;$('middleRawText').textContent=r.text||JSON.stringify(r.result,null,2)}catch(e){notify(e.message)}};renderProject()}
-async function refreshProject(){const pid=currentJob?.project_id||state.project.id;const p=await api('/api/story/projects/'+pid);render(p);document.dispatchEvent(new CustomEvent('middle-refresh',{detail:pid}))}
-async function pollJob(){clearTimeout(pollTimer);try{let j=await api('/api/story/jobs/'+currentJob.id);const seen=new Set();while(j.retry_job_id&&!seen.has(j.id)){seen.add(j.id);j=await api('/api/story/jobs/'+j.retry_job_id)}currentJob=j;localStorage.setItem('naimanga-middle-job',JSON.stringify({...j,clearKeys}));document.dispatchEvent(new CustomEvent('job-update',{detail:j}));notify(j.message||j.status);state.busy=['running','queued'].includes(j.status)||!!j.automatic_retry_pending;$('middleJobActions').hidden=state.busy||j.status==='complete';$('middleRetry').disabled=!j.retryable;$('middleRestart').disabled=!j.restartable;updateControls();if(state.busy)pollTimer=setTimeout(pollJob,1200);else{if(j.status==='complete'){if(j.kind==='compose'){state.selected.clear();saveSelection()}clearKeys.forEach(storageRemove);clearKeys=[];localStorage.removeItem('naimanga-middle-job');await refreshProject();if(batch)await nextBatch()}else if(batch){stopBatch();notify((j.message||'그림 생성 실패')+' 한꺼번에 생성을 중단했습니다. 완료된 그림은 유지됩니다.')}}}catch(e){stopBatch();state.busy=false;updateControls();notify('진행 확인에 실패했습니다. 새로고침하면 저장된 작업을 다시 확인합니다. '+e.message)}}
-async function launchJob(path,payload,message,opts={}){if(isBusy())return;state.busy=true;updateControls();notify(message);try{const r=await api(path,'POST',payload);currentJob={id:r.job_id,project_id:state.project.id};clearKeys=opts.clear||[];localStorage.setItem('naimanga-middle-job',JSON.stringify({...currentJob,clearKeys}));await pollJob();return true}catch(e){state.busy=false;updateControls();notify(e.message);return false}}
-async function retry(restart){if(!currentJob||isBusy())return;state.busy=true;updateControls();try{const r=await api('/api/story/jobs/'+currentJob.id+'/retry','POST',{restart});currentJob={...currentJob,id:r.job_id};localStorage.setItem('naimanga-middle-job',JSON.stringify({...currentJob,clearKeys}));await pollJob()}catch(e){state.busy=false;updateControls();notify(e.message)}}
+$('middleRetry').onclick=()=>retry(false);$('middleRestart').onclick=()=>retry(true);
+$('middleRaw').onclick=async()=>{
+ const job=currentJob;
+ if(!job||job.project_id!==state.project.id)return;
+ try{
+  const r=await api('/api/story/jobs/'+job.id+'/response');
+  if(currentJob!==job)return;
+  $('middleRawText').hidden=false;$('middleRawText').textContent=r.display_text||r.text||JSON.stringify(r.result,null,2);
+ }catch(e){if(currentJob===job)notify(e.message)}
+};
+renderProject()}
+async function refreshProject(){
+ const pid=state.project.id,job=currentJob;
+ const p=await api('/api/story/projects/'+pid);
+ if(pid!==state.project?.id||job!==currentJob)return;
+ render(p);document.dispatchEvent(new CustomEvent('middle-refresh',{detail:pid}));
+}
+async function pollJob(){
+ clearTimeout(pollTimer);
+ let job=currentJob;
+ if(!job||job.project_id!==state.project?.id||!$('middleJobActions'))return;
+ try{
+  let j=await api('/api/story/jobs/'+job.id);
+  const seen=new Set();
+  while(currentJob===job&&j.retry_job_id&&!seen.has(j.id)){
+   seen.add(j.id);j=await api('/api/story/jobs/'+j.retry_job_id);
+  }
+  if(currentJob!==job)return;
+  if(j.project_id!==state.project.id)throw new Error('현재 작품에 속한 작업이 아닙니다.');
+  currentJob=job=j;writeDraft('middle-job',{...j,clearKeys});
+  document.dispatchEvent(new CustomEvent('job-update',{detail:j}));notify(j.message||j.status);
+  state.busy=['running','queued'].includes(j.status)||!!j.automatic_retry_pending;
+  $('middleJobActions').hidden=state.busy||j.status==='complete';$('middleRetry').disabled=!j.retryable;$('middleRestart').disabled=!j.restartable;
+  updateControls();
+  if(state.busy)pollTimer=setTimeout(pollJob,1200);
+  else if(j.status==='complete'){
+   if(j.kind==='compose'){state.selected.clear();saveSelection()}
+   clearKeys.forEach(storageRemove);clearKeys=[];storageRemove('middle-job');
+   await refreshProject();if(currentJob===job&&batch)await nextBatch();
+  }else if(batch){stopBatch();notify((j.message||'그림 생성 실패')+' 한꺼번에 생성을 중단했습니다. 완료된 그림은 유지됩니다.')}
+ }catch(e){
+  if(currentJob!==job)return;
+  stopBatch();state.busy=false;updateControls();notify('진행 확인에 실패했습니다. 새로고침하면 저장된 작업을 다시 확인합니다. '+e.message);
+ }
+}
+function trackJob(job,keys=[]){
+ if(!job||job.project_id!==state.project?.id)return;
+ currentJob=job;clearKeys=keys;
+ $('middleJobActions').hidden=true;$('middleRawText').hidden=true;
+ state.busy=true;updateControls();writeDraft('middle-job',{...job,clearKeys});
+ return pollJob();
+}
+async function launchJob(path,payload,message,opts={}){
+ if(isBusy())return;
+ const pid=state.project.id;
+ state.busy=true;updateControls();notify(message);
+ try{
+  const r=await api(path,'POST',payload);
+  await trackJob({id:r.job_id,project_id:pid},opts.clear||[]);return true;
+ }catch(e){if(pid===state.project.id){state.busy=false;updateControls();notify(e.message)}return false}
+}
+async function retry(restart){
+ const job=currentJob;
+ if(!job||job.project_id!==state.project.id||isBusy())return;
+ state.busy=true;updateControls();
+ try{
+  const options=job.retry_image_settings?await window.ImageCostUI.retryOptions(job,restart):{restart};
+  if(currentJob!==job)return;
+  if(!options){state.busy=false;updateControls();return}
+  const r=await api('/api/story/jobs/'+job.id+'/retry','POST',options);
+  if(currentJob===job)await trackJob({id:r.job_id,project_id:job.project_id},clearKeys);
+ }catch(e){if(currentJob===job){state.busy=false;updateControls();notify(e.message)}}
+}
 async function mutate(path,payload,message,opts={}){if(isBusy())return;state.busy=true;updateControls();try{await api(path,'POST',payload);(opts.clear||[]).forEach(storageRemove);notify(message);currentJob=null;await refreshProject()}catch(e){notify(e.message)}finally{state.busy=false;updateControls()}}
-window.ComicMiddle={render,trackJob(job){currentJob=job;clearKeys=[];localStorage.setItem('naimanga-middle-job',JSON.stringify(job));return pollJob();},saveSettings(payload,key){return launchJob(projectPath()+'/settings',payload,'현재 이야기 설정을 저장하고 있습니다.',{clear:[key]});},renderPage(id,payload={}){return startRender(state.project.pages.find(p=>p.id===id),payload);},setBusy(value){externalBusy=value;if(state.project)updateControls()},resume(){const saved=localStorage.getItem('naimanga-middle-job');batch=readDraft('page-batch');if(batch?.project_id!==state.project?.id)batch=null;if(saved){try{currentJob=JSON.parse(saved);clearKeys=currentJob.clearKeys||[];if(currentJob.project_id===state.project?.id)pollJob()}catch{}}}};
+window.ComicMiddle={
+ render,trackJob,
+ saveSettings(payload,key){return launchJob(projectPath()+'/settings',payload,'현재 이야기 설정을 저장하고 있습니다.',{clear:[key]})},
+ renderPage(id,payload={}){return startRender(state.project.pages.find(p=>p.id===id),payload)},
+ setBusy(value){externalBusy=value;if(state.project)updateControls()},
+ resume(){
+  const job=readDraft('middle-job');
+  if(!job?.id||job.project_id!==state.project?.id)return;
+  batch=readDraft('page-batch');if(batch?.project_id!==state.project.id)batch=null;
+  return trackJob(job,job.clearKeys||[]);
+ }
+};
 
 
-function stopBatch(){batch=null;storageRemove('page-batch');}
+let batchApprovals=null;
+function stopBatch(){batch=null;batchApprovals=null;storageRemove('page-batch');}
 async function beginBatch(){
  if(isBusy()||!state.project)return;
  const ids=state.project.pages.filter(p=>!p.image_url||p.stale).map(p=>p.id);
  if(!ids.length){notify('모든 페이지에 완성된 그림이 있습니다.');return}
+ batchApprovals=null;
+ if(ids.length>1&&state.project.characters_ko?.some(c=>c.references?.some(r=>r.enabled))){
+  const requests=ids.map(id=>({project_id:state.project.id,page_id:id,payload:{reroll:!!state.project.pages.find(p=>p.id===id).image_url}}));
+  state.busy=true;updateControls();
+  try{
+   if(!await window.ImageCostUI.confirmBatch(requests)){notify('일괄 생성을 취소했습니다.');return}
+   batchApprovals=new Map(requests.map(r=>[r.page_id,r.payload]));
+  }catch(e){notify(errorText(e));return}finally{state.busy=false;updateControls()}
+ }
  batch={project_id:state.project.id,remaining:ids,total:ids.length};writeDraft('page-batch',batch);
  await nextBatch();
 }
@@ -76,7 +188,8 @@ async function nextBatch(){
  if(!id){stopBatch();notify('모든 페이지의 그림 생성을 마쳤습니다.');updateControls();return}
  const page=state.project.pages.find(p=>p.id===id);
  if(!page||page.image_url&&!page.stale){await nextBatch();return}
- const started=await startRender(page);
+ const preapproved=batchApprovals?.get(id);batchApprovals?.delete(id);
+ const started=preapproved?await launchJob(projectPath()+'/pages/'+id+'/render',preapproved,'그림을 생성하고 있습니다.'):await startRender(page);
  if(!started&&batch){stopBatch();updateControls();}
 }
 

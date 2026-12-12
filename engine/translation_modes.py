@@ -4,6 +4,11 @@ import json
 import re
 
 MODES = ('full', 'dialogue', 'off')
+PROMPT_VERSIONS = ('v1', 'v2')
+
+def prompt_version(settings=None):
+    # Unversioned projects keep the behavior of the build preceding this selector.
+    return (settings or {}).get('prompt_version', 'v2')
 
 def state_summary(panel):
     return '; '.join(actor + ': ' + ', '.join(state.get('appearance', [])) +
@@ -13,14 +18,23 @@ def state_summary(panel):
 def options(value=None, previous=None):
     result = dict(previous or {'translation_mode': 'full'})
     if value is not None:
-        if not isinstance(value, dict) or set(value) - {'translation_mode', 'concise_prompts'}:
+        if not isinstance(value, dict) or set(value) - {'translation_mode', 'concise_prompts', 'prompt_version'}:
             raise ValueError('번역 옵션 형식을 확인해 주세요.')
         result.update(value)
+    if prompt_version(result) not in PROMPT_VERSIONS:
+        raise ValueError('프롬프트 버전은 V1 또는 V2를 선택해 주세요.')
     if result.get('translation_mode') not in MODES:
         raise ValueError('전체 한글, 대사만 한글, 번역 안 함 중 선택해 주세요.')
     if 'concise_prompts' in result and type(result['concise_prompts']) is not bool:
         raise ValueError('짧은 묘사 설정은 켜기 또는 끄기로 선택해 주세요.')
     return result
+
+def project_options(project, changes):
+    saved = project.get('generation_options')
+    merged = options(changes, options(saved))
+    if prompt_version(merged) != prompt_version(saved):
+        raise ValueError('프롬프트 버전은 새 이야기 시작에서 선택할 수 있어요.')
+    return merged
 
 def concise_instruction(value=None):
     if not options(value).get('concise_prompts', False):
@@ -75,7 +89,8 @@ def translate_dialogue(wb, folder, project, panels, rules):
         return
     task = rules + '\nReturn JSON {"panels":[{"id":"exact ID","dialogues_ko":["Korean line"]}]}. Return every supplied panel in order. Preserve IDs and line counts; [] stays []. Return no descriptions or commentary.\n'
     context = dialogue_context(project, panels)
-    obj = wb.call(folder, 'output_translation', task + json.dumps(context, ensure_ascii=False))
+    obj = wb.call(folder, 'output_translation', task + json.dumps(context, ensure_ascii=False),
+                  generation_options=project.get('generation_options'))
     rows = obj.get('panels')
     if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows) or [r.get('id') for r in rows] != [p['id'] for p in panels]:
         raise ValueError('번역된 컷 순서가 달라요. 원문을 보존했어요.')

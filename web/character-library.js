@@ -1,4 +1,4 @@
-/* Local character preset completion. Explicit selection copies only the three text fields. */
+/* Local character preset completion. The host handles associated references on selection. */
 (function(global) {
   'use strict';
   const attached = new WeakMap();
@@ -39,7 +39,7 @@
     const title=doc.createElement('strong');title.textContent='저장된 캐릭터';
     const manage=doc.createElement('a');manage.href='/characters';manage.target='_blank';manage.rel='noopener';manage.textContent='프리셋 관리';heading.append(title,manage);
     const list=doc.createElement('div');list.id=popup.id+'-list';list.setAttribute('role','listbox');list.setAttribute('aria-label','캐릭터 프리셋');
-    const help=doc.createElement('p');help.className='character-library-hint';help.textContent='불러오면 이름·성격·외형 입력이 바뀝니다. 작품의 인물 ID는 유지됩니다.';
+    const help=doc.createElement('p');help.className='character-library-hint';help.textContent=inputs.onSelect?'인물 설정과 참조를 함께 불러옵니다. 기존 참조는 교체 전에 확인합니다.':'불러오면 이름·성격·외형 입력이 바뀝니다. 작품의 인물 ID는 유지됩니다.';
     popup.append(heading,list,help);(input.closest('dialog')||doc.body).appendChild(popup);
     const previous={};
     for(const key of ['aria-autocomplete','aria-haspopup','aria-controls','aria-expanded','aria-activedescendant']) previous[key]=input.getAttribute(key);
@@ -64,6 +64,8 @@
       visible.forEach((row,index)=>{
         const option=doc.createElement('div');option.id=popup.id+'-option-'+index;option.className='character-library-option';option.setAttribute('role','option');option.setAttribute('aria-selected','false');
         const name=doc.createElement('p');name.className='character-library-option-name';name.textContent=row.name;option.appendChild(name);
+        const summary=global.CharacterReferences?.summary(row.references);
+        if(summary&&inputs.onSelect){const line=doc.createElement('p');line.className='character-library-option-detail';line.textContent=summary;option.appendChild(line);}
         for(const [label,value] of [['별칭',(row.aliases||[]).join(', ')],['성격',row.personality],['외형',row.appearance]]) {if(!value)continue;const line=doc.createElement('p');line.className='character-library-option-detail';line.textContent=label+' · '+(value.length>160?value.slice(0,160)+'…':value);line.title=value;option.appendChild(line);}
         const button=doc.createElement('button');button.type='button';button.className='character-library-load';button.textContent='이 캐릭터 불러오기';button.addEventListener('click',event=>{event.preventDefault();choose(index);});option.appendChild(button);
         list.appendChild(option);

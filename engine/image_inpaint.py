@@ -171,11 +171,11 @@ def render(workbench,pid,gid,request,value,progress):
             if len(images)!=1 or images[0].file_size>40_000_000: raise ValueError('인페인팅 PNG 응답을 확인하지 못했어요.')
             raw=archive.read(images[0])
         (folder/'api.png').write_bytes(raw)
+        from .image_color import monochrome, grayscale
         with Image.open(io.BytesIO(raw)) as generated:
             if generated.format!='PNG' or generated.size!=source.size: raise ValueError('인페인팅 응답의 크기가 원본과 달라요.')
-            output=Image.composite(generated.convert('RGBA'),source,blend_mask(mask,feather))
-        from .image_color import monochrome, grayscale
-        if monochrome(settings): output=grayscale(output)
+            edited=grayscale(generated) if monochrome(settings) else generated.convert('RGBA')
+            output=Image.composite(edited,source,blend_mask(mask,feather))
         (folder/'page.png').write_bytes(png(output))
         record.update(status='rendered',verified=True,verification_kind='mask_composite_sha256',
             image_url=f'/files/{pid}/{relative}/page.png',image_sha256=sha(folder/'page.png'),

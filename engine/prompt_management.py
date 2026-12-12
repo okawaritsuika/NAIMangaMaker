@@ -19,6 +19,44 @@ AUTHOR_NOTE = 'Perform only the current task. Established facts and accepted sto
 FIELDS = ('system_prompt', 'author_note', 'task_template', 'before_task', 'after_task')
 ROOT = Path(__file__).resolve().parent
 LOCK = threading.RLock()
+# Keep the stage's dynamic task and its recovery hash stable. These editable
+# defaults apply only when a new request is first snapshotted.
+COMIC_GUIDANCE = {
+    'input_translation': (
+        'Translate embedded dialogue literally, including unquoted lines followed by a speech verb. '
+        'Preserve who says what, pauses, questions, negations, panel order, and whether an action has happened yet. '
+        'Resolve ambiguous counters and idioms using the surrounding action and addressee. '
+        'Never replace a line with an observation about the scene. Keep explicit shots, screen sides and counts.'),
+    'story': (
+        'Stage each requested instant as a readable comic panel. Respect explicit lines and silent beats. '
+        'For new beats, show a visible cause, its effect or a revealing reaction. Give each cut new visual information. '
+        'Keep landmarks, lighting, screen direction, eyelines and prop ownership consistent until a depicted change. '
+        'Choose one possible viewpoint: a POV sees what the observer sees, without showing the observer from outside. '
+        'If a foreground shoulder and a target must both appear, choose an over-the-shoulder view. '
+        'Match the crop to the focal action. Keep the point of contact visible. Describe tangible poses, not sounds or thoughts. '
+        'List camera.subjects from screen left to right. The visible speaker owns panel.actor. '
+        'Keep each person’s own action in their pose and use consistent visual traits rather than ID codes in prose. '
+        'If speech is requested, use one short spoken breath with a purpose. Avoid narrating what the art shows. '
+        'Favor a clear focal subject over complex reflections and crowds unless requested. Reserve main for a real emphasis. '
+        'For edits and reframing, the requested scope and fixed facts take priority.'),
+    'output_translation': (
+        'Write dialogue for small Korean comic balloons. Prefer a single short breath, about 12–16 characters when natural. '
+        'Keep the complete meaning, timing, politeness and punchline. Never truncate a line to fit. '
+        'Omit added speaker labels, enclosing quotation marks, stage directions and forced line breaks.'),
+    'director': (
+        'Budget for a complete comic using target_slots_left, including the current request. '
+        'Follow the user and accepted panels first. Adapt story_idea to the registered cast. '
+        'Never give an unregistered person an on-screen action or a line. '
+        'Characters know only what they have seen or been told. Reveal essential motives to the reader. '
+        'Give each page a distinct turn. Use ordinary cuts to skip predictable movements. '
+        'State what changes and why. '
+        'Leave enough room to show the consequence of a choice or pay off an earlier visual clue. '
+        'A routine greeting or walking toward a goal is rarely an ending. In the last two slots aim to finish. '
+        'Use brief dialogue to reveal motives or a change of heart. Let characters speak in distinct voices. '
+        'If a character asks a question, give the reader a clear answer through action or a reply. '
+        'When user_dialogue is supplied, honor it throughout: none requires purely visual storytelling, '
+        'with requires a visible speaker and one short line in every new panel.'),
+}
 STAGES = {
     'input_translation': ('입력 영어 번역', 'glm-4-6', '사용자가 입력한 문장을 영어 작업 지시로 변환합니다.', '입력에 영어 이외의 문자가 있을 때. ID·선택값·빈값은 유지합니다.'),
     'cast_plan': ('자동 시작 인물 계획', 'glm-4-6', '요청한 관계를 만족하는 최소 인물 설정을 준비합니다.', '자동 작품을 시작하며 사용자가 인물 설정을 지정하지 않았을 때.'),
@@ -56,7 +94,7 @@ def defaults(stage, model=None):
     from .basic_expansion import SYSTEM
     return dict(system_prompt=SYSTEM if model == 'xialong-v1' else 'You are a helpful assistant.',
                 author_note=AUTHOR_NOTE,
-                task_template='{{task}}', before_task='', after_task='')
+                task_template='{{task}}', before_task=COMIC_GUIDANCE.get(stage, ''), after_task='')
 
 
 def _settings_path(workbench):
@@ -371,7 +409,7 @@ def state_context_retry_updates(folder):
         return updates
 
 
-def prepare_request(workbench, folder, stage, base_request):
+def prepare_request(workbench, folder, stage, base_request, *, generation_options=None):
     """Called only by Workbench.call, before its existing recovery stage runner."""
     if not isinstance(stage, str) or not re.fullmatch('[a-z][a-z0-9_]*', stage):
         raise ValueError('생성 단계 이름이 올바르지 않아요.')
@@ -417,17 +455,24 @@ def prepare_request(workbench, folder, stage, base_request):
             if preserved['request_sha256'] != _digest(preserved['request']):
                 raise ValueError('저장된 프롬프트 스냅샷이 변경되었어요.')
         else:
+            from .translation_modes import prompt_version
+            version = prompt_version(generation_options)
             data = _profiles(workbench)
             config = _effective(data, stage, base_request['model'])
             custom = folder / 'story_profile_override.json'
             overridden = stage in data['profiles'] or stage in data['bindings']
+            if version == 'v1' and not overridden:
+                config['before_task'] = ''
             if stage == 'story' and custom.exists():
                 config = _config(_read(custom)['config'], defaults(stage, base_request['model']))
                 overridden = True
+            overridden = overridden or bool(config['before_task'])
             request = _apply(base_request, stage, config) if overridden else copy.deepcopy(base_request)
             preserved = dict(version=VERSION, stage=stage, at=_now(), profile_revision=data['revision'],
                 overridden=overridden, config=config, base_request=base_request, request=request,
                 base_request_sha256=_digest(base_request), request_sha256=_digest(request))
+            if stage in COMIC_GUIDANCE or generation_options is not None:
+                preserved['prompt_version'] = version
             # Pin the profile before any memory-generation stages can fail.
             _save(snapshot, preserved)
     from .context_budget import fit_request

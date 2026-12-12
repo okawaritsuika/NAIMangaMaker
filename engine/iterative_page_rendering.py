@@ -20,15 +20,69 @@ def _automatic(project, page):
 
 
 def _set_overrides(project, page, value):
-    from .iterative_comic_render import validate_prompt_overrides
+    from .iterative_comic_render import validate_prompt_overrides, _lettering
     settings, audit = _automatic(project, page)
     if value is None:
         page.pop('prompt_overrides', None)
         page.pop('prompt_overrides_source_sha256', None)
     else:
-        page['prompt_overrides'] = validate_prompt_overrides(value,
+        edits = validate_prompt_overrides(value,
             len(settings['v4_prompt']['caption']['char_captions']))
+        # A removed speaker must not leave their lines in our automatic Text: suffix.
+        # Never rewrite an explicitly edited base prompt or an archived render.
+        if audit['page_global_text_block']:
+            panels = audit['source']['panels']
+            lines = [line for p in panels for line in p.get('dialogues_ko', [])]
+            base = settings['prompt'].removesuffix(_lettering(lines))
+            def generated_prompt(rows):
+                kept = {row.get('source_index', i) for i, row in enumerate(rows)}
+                speakers = {actor['panel_id'] for actor in audit['actors']
+                            if actor['source_index'] in kept and actor['dialogue_count']}
+                return base + _lettering([line for p in panels if p['id'] in speakers
+                                          for line in p.get('dialogues_ko', [])])
+            previous = page.get('prompt_overrides')
+            if (edits['prompt'] == settings['prompt'] or
+                    (previous and edits['prompt'] == generated_prompt(previous['characters']))):
+                edits['prompt'] = generated_prompt(edits['characters'])
+        page['prompt_overrides'] = edits
         page['prompt_overrides_source_sha256'] = audit['prompt_source_sha256']
+
+
+def _apply_image_settings(project, page, payload):
+    from .image_preferences import validate
+    changes = payload['image_settings']
+    prefs = validate(changes, base=page.get('image_settings', {}))
+    # Cost confirmation echoes the effective size and steps. Materializing
+    # implicit defaults would change the source hash of an unchanged prompt.
+    if (page.get('prompt_overrides') is not None and 'prompt_overrides' not in payload
+            and changes.keys() <= {'width', 'height', 'steps'}):
+        current, _ = _automatic(project, page)
+        if all(current[k] == v for k, v in changes.items()):
+            return
+    page['image_settings'] = prefs
+    for key in ('width', 'height'):
+        if key in prefs:
+            page[key] = prefs[key]
+
+
+def _apply_render_options(project, page, data):
+    """Use the same prompt selection and seed for the quote and the image."""
+    if 'image_settings' in data:
+        _apply_image_settings(project, page, data)
+    if 'prompt_overrides' in data:
+        _set_overrides(project, page, data['prompt_overrides'])
+    if 'seed' in data:
+        seed = data['seed']
+        if type(seed) is not int or not 0 <= seed < 2**32:
+            raise ValueError('Seed must be an unsigned 32-bit integer')
+        page['seed'] = seed
+    elif data.get('reroll') or page.get('renders') or page.get('status') in {'rendered', 'failed'}:
+        previous = {row.get('seed') for row in page.get('renders', [])}
+        previous.add(_automatic(project, page)[0]['seed'])
+        seed = secrets.randbits(32)
+        while seed in previous:
+            seed = secrets.randbits(32)
+        page['seed'] = seed
 
 
 class RenderingMixin:
@@ -73,7 +127,7 @@ class RenderingMixin:
 
 def render_project_page(workbench, project_id, page_id, progress=lambda _: None, *, payload=None):
     from .iterative_comic import identity, now
-    from .iterative_comic_render import build_settings, render_page, read, _digest, RENDER_VERSION, LEGACY_RENDER_VERSION
+    from .iterative_comic_render import build_settings, render_page, read, _digest, project_render_version, LEGACY_RENDER_VERSION
     if payload is None:
         payload = {}
     if not isinstance(payload, dict) or type(payload.get('reroll', False)) is not bool:
@@ -108,36 +162,25 @@ def render_project_page(workbench, project_id, page_id, progress=lambda _: None,
         version = saved_audit.get('render_version', LEGACY_RENDER_VERSION)
     else:
         request_page = copy.deepcopy(page)
-        version = RENDER_VERSION
+        version = project_render_version(project)
     if recovering and any(page.get(key) != request_page.get(key)
                           for key in (('id', 'panel_ids', 'layout', 'width', 'height') if apply_result
                                       else ('id', 'panel_ids', 'layout'))):
         raise ValueError('The saved render page composition changed; its artifacts were preserved')
-    if not recovering and 'image_settings' in payload:
-        from .image_preferences import validate
-        prefs = validate(payload['image_settings'], base=request_page.get('image_settings', {}))
-        request_page['image_settings'] = prefs
-        for key in ('width', 'height'):
-            if key in prefs:
-                request_page[key] = prefs[key]
-    if not recovering and 'prompt_overrides' in payload:
-        _set_overrides(project, request_page, payload['prompt_overrides'])
-    if not recovering and 'seed' in payload:
-        seed = payload['seed']
-        if type(seed) is not int or not 0 <= seed < 2**32:
-            raise ValueError('Seed must be an unsigned 32-bit integer')
-        request_page['seed'] = seed
-    elif not recovering and (payload.get('reroll') or page.get('renders') or page.get('status') in {'rendered', 'failed'}):
-        previous = {row.get('seed') for row in page.get('renders', [])}
-        previous.add(_automatic(project, page)[0]['seed'])
-        seed = secrets.randbits(32)
-        while seed in previous:
-            seed = secrets.randbits(32)
-        request_page['seed'] = seed
+    if not recovering:
+        _apply_render_options(project, request_page, payload)
     settings, audit = build_settings(project, request_page, render_version=version)
     request_page['seed'] = settings['seed']
     # Bind the saved page's explicit seed to the exact request snapshot.
     settings, audit = build_settings(project, request_page, render_version=version)
+    from .reference_cost import candidates, redeem
+    saved_result = any((folder / name).is_file() for name in ('page.png', 'api.png', 'response.zip'))
+    references = None
+    if not saved_result and (payload.get('reference_ticket') or candidates(project, audit)):
+        if not payload.get('reference_ticket'):
+            raise ValueError('참조 사용으로 Anlas가 추가됩니다. 생성 비용을 먼저 확인해 주세요.')
+        credential = workbench.image_key_provider()
+        references = redeem(workbench, project, request_page, settings, audit, credential, payload)
     if saved_audit is not None:
         if saved_audit['source_sha256'] != audit['source_sha256'] or read(folder/'settings.json') != settings:
             raise ValueError('The interrupted render source or settings changed; its image was preserved')
@@ -154,6 +197,9 @@ def render_project_page(workbench, project_id, page_id, progress=lambda _: None,
         if not apply_result:
             record.update(studio_candidate=True, studio_source_sha256=payload.get('source_sha256'))
         page.setdefault('renders', []).append(record)
+    if references is not None:
+        record['references'] = references['items']
+        record['reference_anlas'] = references['cost']
     if apply_result:
         page['seed'] = settings['seed']
         for key in ('prompt_overrides', 'prompt_overrides_source_sha256', 'image_settings', 'width', 'height'):
@@ -167,9 +213,11 @@ def render_project_page(workbench, project_id, page_id, progress=lambda _: None,
     try:
         if session is not None:
             session.stage_started('image', folder)
-        key = '' if (folder/'page.png').exists() else workbench.image_key_provider()
-        result = render_page(project, request_page, folder, key, progress=progress,
-                             anlas_confirmed=payload.get('anlas_confirmed') is True)
+        if references is None:
+            credential = '' if saved_result else workbench.image_key_provider()
+        result = render_page(project, request_page, folder, credential, progress=progress,
+                             anlas_confirmed=payload.get('anlas_confirmed') is True,
+                             **({'references': references} if references is not None else {}))
         if session is not None:
             session.stage_completed('image', folder)
     except Exception as error:

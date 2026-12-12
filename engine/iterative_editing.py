@@ -37,15 +37,31 @@ def _stale(project, panel_id):
             _clear_prompt(page)
 
 
+def _restore_index(active, archived, record, prefix=''):
+    # A neighbor can still be in the trash. Follow its original links to a
+    # surviving neighbor before falling back to the index at deletion time.
+    positions = {row['id']: i for i, row in enumerate(active)}
+    links = ((prefix + 'next_id', 0), (prefix + 'previous_id', 1))
+    for key, offset in links:
+        if record.get(key) in positions:
+            return positions[record[key]] + offset
+    for key, offset in links:
+        neighbor = record.get(key)
+        seen = set()
+        while neighbor in archived and neighbor not in seen:
+            seen.add(neighbor)
+            neighbor = archived[neighbor].get(key)
+        if neighbor in positions:
+            return positions[neighbor] + offset
+    return min(record.get(prefix + 'index', len(active)), len(active))
+
+
 class EditMixin(RenderingMixin):
     def _replace_panel(self, project, index, candidate, folder, reason):
         from .iterative_comic import save, now
         original = project['panels'][index]
         candidate['id'] = original['id']
         self.validate({'panels': [candidate]}, project['cast'], 1)
-        subjects = candidate['camera']['subjects']
-        if candidate.get('dialogues') and candidate.get('actor') not in subjects:
-            raise ValueError('대사를 말하는 인물이 화면에 있어야 해요.')
         versions = project.setdefault('panel_versions', {}).setdefault(original['id'], [])
         versions.append(dict(panel=copy.deepcopy(original), saved_at=now(), reason=reason))
         project['panels'][index] = candidate
@@ -91,7 +107,7 @@ class EditMixin(RenderingMixin):
         folder = self.operation(project_id, dict(operation='edit_panel', panel_id=panel_id, **changes))
         save(folder / 'before.json', project)
         progress('변경한 내용만 영어 요청에 반영하고 있어요.')
-        en = self.english(folder, changes)
+        en = self.english(folder, changes, project.get('generation_options'))
         candidate = copy.deepcopy(original)
         for ko, english in (('description_ko', 'description'), ('background_ko', 'background')):
             if ko in changes:
@@ -144,14 +160,15 @@ class EditMixin(RenderingMixin):
         instruction = _text(payload.get('instruction', ''), '추가 요청', empty=True)
         folder = self.operation(project_id, dict(operation='reroll_panel', panel_id=panel_id, mode=mode, dialogue=dialogue, instruction=instruction))
         save(folder / 'before.json', project)
-        en = self.english(folder, {'instruction': instruction})
+        en = self.english(folder, {'instruction': instruction}, project.get('generation_options'))
         canonical = lambda row: {k: copy.deepcopy(v) for k, v in row.items() if not k.endswith('_ko') and k not in ('origin', 'display_language', 'dialogue_language')}
         context = dict(anchor=canonical(original), previous=canonical(project['panels'][index - 1]) if index else None,
                        next=canonical(project['panels'][index + 1]) if index + 1 < len(project['panels']) else None,
                        instruction=en.get('instruction', ''))
         progress('선택한 장면의 새 시점을 만들고 있어요.' if mode == 'camera' else '같은 장면을 요청에 맞게 다시 구성하고 있어요.')
         if mode == 'camera':
-            raw = self.call(folder, 'story', '''Choose a genuinely different camera angle or framing for the EXACT SAME frozen instant in anchor. Do not advance time or perform the action again. No changes to action, background, pose, outfit or held objects. Keep camera.subjects EXACTLY the anchor subjects so active states are preserved. Follow the user's camera request. Return JSON {"camera":{"subjects":["unchanged actor IDs"],"focus":"English focal point","framing":"English shot size","angle":"English viewpoint"},"dialogues":["zero or one short English line"]}. For an actorless anchor return dialogues=[].\n''' + DIALOGUE[dialogue] + '\n' + json.dumps(context, ensure_ascii=False), memory=self.facts(project), model='xialong-v1')
+            raw = self.call(folder, 'story', '''Choose a genuinely different camera angle or framing for the EXACT SAME frozen instant in anchor. Do not advance time or perform the action again. No changes to action, background, pose, outfit or held objects. Keep camera.subjects EXACTLY the anchor subjects so active states are preserved. Follow the user's camera request. Return JSON {"camera":{"subjects":["unchanged actor IDs"],"focus":"English focal point","framing":"English shot size","angle":"English viewpoint"},"dialogues":["zero or one short English line"]}. For an actorless anchor return dialogues=[].\n''' + DIALOGUE[dialogue] + '\n' + json.dumps(context, ensure_ascii=False), memory=self.facts(project), model='xialong-v1',
+                            generation_options=project.get('generation_options'))
             camera = raw.get('camera')
             if not isinstance(camera, dict):
                 raise ValueError('새 시점을 확인하지 못했어요. 원문은 보존했어요.')
@@ -165,7 +182,8 @@ class EditMixin(RenderingMixin):
             task = '''Replace only the selected anchor with ONE alternative depiction of the same story beat. Follow the user's changes to acting, expression or staging; preserve identity, active outfit, held objects and location unless explicitly changed by the instruction. Neither previous nor next is rewritten; next has not happened yet. Do not add a new scene or advance to the next event. Return one panel, same cast IDs.\n''' + DIALOGUE[dialogue] + '\n' + json.dumps(context, ensure_ascii=False) + '\n' + SCHEMA
             from .translation_modes import concise_instruction
             task += concise_instruction(project.get('generation_options'))
-            raw = self.call(folder, 'story', task, memory=self.facts(project), model='xialong-v1')
+            raw = self.call(folder, 'story', task, memory=self.facts(project), model='xialong-v1',
+                            generation_options=project.get('generation_options'))
             if raw.get('conflict'):
                 raise ValueError('앞뒤 장면과 충돌하는 요청이에요. 원문을 확인하거나 요청을 바꿔 주세요.')
             save(folder / 'input_en.json', dict(en, state_change=en.get('instruction', '')))
@@ -268,22 +286,12 @@ class EditMixin(RenderingMixin):
             raise ValueError('복원할 페이지의 컷 원문을 찾을 수 없어요.')
         for panel_id in sorted(missing, key=lambda key: archived[key].get('deleted_at', ''), reverse=True):
             record = archived.pop(panel_id)
-            ids = [panel['id'] for panel in project['panels']]
-            if record.get('next_id') in ids:
-                at = ids.index(record['next_id'])
-            elif record.get('previous_id') in ids:
-                at = ids.index(record['previous_id']) + 1
-            else:
-                at = min(record['index'], len(ids))
+            at = _restore_index(project['panels'], archived, record)
             project['panels'].insert(at, record['panel'])
-        at = min(page.pop('deleted_index', len(project['pages'])), len(project['pages']))
-        ids = [row['id'] for row in project['pages']]
-        previous_id, next_id = page.pop('deleted_previous_id', None), page.pop('deleted_next_id', None)
-        if next_id in ids:
-            at = ids.index(next_id)
-        elif previous_id in ids:
-            at = ids.index(previous_id) + 1
-        page.pop('deleted_at', None)
+        deleted = {row['id']: row for row in project['deleted_pages']}
+        at = _restore_index(project['pages'], deleted, page, 'deleted_')
+        for key in ('deleted_at', 'deleted_index', 'deleted_previous_id', 'deleted_next_id'):
+            page.pop(key, None)
         project['deleted_pages'].remove(page)
         project['pages'].insert(at, page)
         for index, row in enumerate(project['pages'], 1):

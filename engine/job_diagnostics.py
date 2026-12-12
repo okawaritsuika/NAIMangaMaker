@@ -66,6 +66,11 @@ def diagnose(job, folder=None, exc=None):
         category, summary = 'unknown', '남아 있는 기록만으로 오류 종류를 확인하지 못했어요.'
     stage = identifier(job.get('stage'), 'preparation')
     label = STAGES[stage][0] if stage in STAGES else '이미지 생성' if stage == 'image' else '작업 처리'
+    if stage == 'context_summary':
+        label = '이야기 문맥 요약'
+        if error_type == 'ValueError' and category == 'validation' and job.get('stage_complete'):
+            summary = '요약을 받았지만 다음 요청에 맞게 문맥을 정리하지 못했어요. 기존 컷과 원문은 보존했어요.'
+            action = '이어서 진행을 눌러 이 단계부터 다시 시도해 주세요.'
     if job.get('stage_complete'):
         label += ' · 응답 처리'
     if job.get('kind') in ('render', 'studio_render'):

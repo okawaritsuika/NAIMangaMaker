@@ -17,6 +17,38 @@ from .job_diagnostics import diagnose, failure_message
 API_VERSION = 'editing-v1'
 
 
+def _accepted_panels(job, folder):
+    """Expose validated English cuts on demand, separately from a failed translation."""
+    if (not folder or job.get('stage') != 'output_translation' or
+            job.get('status') not in ('failed', 'interrupted') or folder.name != 'output_translation'):
+        return []
+    operation = folder.parent
+    if job.get('archived_response') and operation.parent.name == 'recovery_attempts':
+        operation = operation.parent.parent
+    try:
+        panels = read(operation / 'accepted_english.json')
+        ids = read(operation / 'recovery_panel_ids.json')
+        if not isinstance(panels, list) or [p['id'] for p in panels] != ids:
+            return []
+        return [dict(id=p['id'], description=p['description'], dialogues=p['dialogues']) for p in panels
+                if isinstance(p.get('description'), str) and isinstance(p.get('dialogues'), list)
+                and all(isinstance(line, str) for line in p['dialogues'])]
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+
+
+def _retry_text_stage(job, previous, exc):
+    if job.get('auto_run_id') or job['kind'] in ('render', 'studio_render'):
+        return False
+    malformed = isinstance(exc, (json.JSONDecodeError, IncompleteResponseError))
+    if job.get('stage') == 'output_translation':
+        retried = (previous.get('stage') == 'output_translation' and
+                   previous.get('operation_id') == job['operation_id'])
+        transient = isinstance(exc, TimeoutError) or getattr(exc, 'code', None) in (502, 503, 504)
+        return (malformed or transient) and not retried
+    return malformed and job.get('automatic_retries', 0) < 2
+
+
 def validate_job_payload(kind, payload):
     if not isinstance(payload, dict):
         raise ValueError('요청 형식이 올바르지 않아요.')
@@ -59,6 +91,10 @@ class App:
         for path in (self.workbench.directory / '_jobs').glob('j*.json'):
             try:
                 job = read(path)
+                if (not isinstance(job, dict) or job.get('id') != path.stem or
+                        not re.fullmatch(r'j[0-9a-f]{12}', path.stem) or
+                        not isinstance(job.get('created', job.get('updated', '')), str)):
+                    continue
                 job['automatic_retry_pending'] = False
                 if job.get('status') in ('queued', 'running'):
                     project = disk_project(self.workbench, job['project_id']) if job.get('project_id') else None
@@ -69,7 +105,7 @@ class App:
                         job['result_project_sha256'] = digest(project)
                     save(path, job)
                 self.jobs[job['id']] = job
-            except (ValueError, KeyError, OSError):
+            except (ValueError, KeyError, OSError, TypeError, AttributeError):
                 continue
         from .iterative_autobook import AutoBooks
         self.auto = AutoBooks(self)
@@ -97,10 +133,20 @@ class App:
             value['restartable'] = bool(candidate and not reason)
             value['retryable'] = value['restartable']
             folder = self.response_folder(job)
+            if value['retryable'] and job['kind'] in ('render', 'studio_render'):
+                value['retry_reference_context'] = True
+                settings = job['payload'].get('image_settings') or {}
+                if isinstance(settings, dict):
+                    value['retry_image_settings'] = {k: settings[k] for k in
+                        ('width', 'height', 'steps', 'model') if k in settings}
+                    value['saved_image_response'] = bool(folder and any(
+                        (folder / name).is_file() for name in ('response.zip', 'api.png', 'page.png')))
             if job.get('status') in ('failed', 'interrupted'):
                 value['diagnostic'] = job.get('diagnostic') or diagnose(job, folder)
             raw = (folder / 'story.txt') if folder else None
             available = bool(folder and folder.exists() and any(folder.iterdir()))
+            if candidate and job.get('stage') == 'output_translation' and not available:
+                available = bool(_accepted_panels(job, folder))
             value['raw'] = dict(available=available, stage=job.get('stage'),
                 characters=len(raw.read_text(encoding='utf-8')) if raw and raw.exists() else 0,
                 response_url='/api/jobs/' + job['id'] + '/response' if available else None)
@@ -108,7 +154,14 @@ class App:
 
     def list_jobs(self):
         with self.lock:
-            return [self.public_job(j) for j in sorted(self.jobs.values(), key=lambda j: j.get('created', j.get('updated', '')), reverse=True)]
+            rows = []
+            for job in sorted(self.jobs.values(), key=lambda j: j.get('created', j.get('updated', '')), reverse=True):
+                try:
+                    rows.append(self.public_job(job))
+                except (ValueError, KeyError, OSError, TypeError, AttributeError):
+                    # The retry check also reads the project, which may be damaged.
+                    continue
+            return rows
 
     def response_folder(self, job):
         if not job.get('project_id') or not job.get('stage_folder'):
@@ -140,6 +193,19 @@ class App:
                 return dict(job_id=value['id'], stage=value.get('stage'), text=raw, result=result,
                             files=[p.name for p in folder.iterdir() if p.is_file()] if folder and folder.exists() else [])
             result = item(job)
+            if job.get('stage') == 'context_summary' and result['text']:
+                result['display_text'] = ('다음 요청에 사용할 이야기 요약입니다. 완성된 컷은 그대로 보관됩니다.\n\n'
+                                          + result['text'])
+            accepted = _accepted_panels(job, self.response_folder(job))
+            if accepted:
+                result['accepted_panels'] = accepted
+                lines = ['번역 전 저장된 원문 · ' + str(len(accepted)) + '컷']
+                for i, panel in enumerate(accepted, 1):
+                    lines.append(f"{i}컷  " + panel['description'])
+                    lines.extend('  “' + line + '”' for line in panel['dialogues'])
+                if result['text']:
+                    lines.extend(['', '번역 단계 응답', result['text']])
+                result['display_text'] = '\n'.join(lines)
             previous, seen = job.get('retry_of'), set()
             result['attempts'] = []
             while previous and previous not in seen and previous in self.jobs:
@@ -190,7 +256,8 @@ class App:
             self.pool.submit(self.work, jid)
             return dict(job_id=jid)
 
-    def retry(self, jid, *, restart=False, auto_run_id=None, automatic=False):
+    def retry(self, jid, *, restart=False, auto_run_id=None, automatic=False,
+              image_key_id=None, anlas_confirmed=False, reference_ticket=None, reference_seed=None):
         with self.lock:
             job = self.get_job(jid)
             self.auto.guard(job['project_id'], auto_run_id)
@@ -199,12 +266,27 @@ class App:
                 raise ValueError(public['retry_conflict'] or '실패하거나 중단된 생성 단계만 재시도할 수 있어요.')
             if job['project_id'] in self.active:
                 raise ValueError('이 작품의 이전 요청이 진행 중이에요.')
+            payload = job['payload']
+            if job['kind'] in ('render', 'studio_render'):
+                if automatic:
+                    raise ValueError('그림 요청은 결과와 사용량을 확인한 뒤 직접 재시도해 주세요.')
+                # Recovery may reuse an artifact, but new requests need a fresh cost check.
+                payload = dict(payload)
+                payload.pop('anlas_confirmed', None)
+                payload.pop('image_key_id', None)
+                payload.pop('reference_ticket', None)
+                if reference_ticket:
+                    payload.update(reference_ticket=reference_ticket, seed=reference_seed)
+                if image_key_id is not None:
+                    payload['image_key_id'] = image_key_id
+                    if anlas_confirmed is True:
+                        payload['anlas_confirmed'] = True
             # A fresh operation still shares the project's summary cache. An
             # explicit restart must release its failed attempt before reuse.
             if not restart or (not automatic and job.get('stage') == 'context_summary'):
                 archive_failed_stage(self.workbench, job, automatic=automatic)
                 self.persist(job)
-            return self.job(job['kind'], job['payload'], job['project_id'], job.get('target_id'), retry=job, restart=restart,
+            return self.job(job['kind'], payload, job['project_id'], job.get('target_id'), retry=job, restart=restart,
                             auto_run_id=auto_run_id or job.get('auto_run_id'), auto_step_key=job.get('auto_step_key'),
                             automatic_retries=job.get('automatic_retries', 0)+1 if automatic else 0)
 
@@ -218,6 +300,7 @@ class App:
                 job['message'] = str(message)
                 self.persist(job)
         with RecoverySession(self.workbench, job, changed) as session:
+            outcome = {}
             try:
                 with self.lock:
                     job['status'] = 'running'
@@ -255,8 +338,8 @@ class App:
                     project = getattr(wb, kind)(pid, job['payload'], progress)
                 with self.lock:
                     session.flush(success=True)
-                    job.update(status='complete', message='완료했어요.', project_id=project['id'],
-                               result_project_sha256=digest(disk_project(wb, pid)))
+                    outcome.update(status='complete', message='완료했어요.', project_id=project['id'],
+                                   result_project_sha256=digest(disk_project(wb, pid)))
             except Exception as exc:
                 diagnostic = diagnose(job, self.response_folder(job), exc)
                 message = failure_message(diagnostic, exc)
@@ -266,24 +349,24 @@ class App:
                             session.flush(success=False)
                         except ValueError as guard_error:
                             message = str(guard_error)
-                    job.update(status='failed', message=message, error=message, error_type=type(exc).__name__, diagnostic=diagnostic)
-                    job['automatic_retry_pending'] = bool(isinstance(exc,(json.JSONDecodeError, IncompleteResponseError))
-                        and not job.get('auto_run_id') and job['kind'] not in ('render','studio_render')
-                        and job.get('automatic_retries',0)<2)
+                    outcome.update(status='failed', message=message, error=message,
+                                   error_type=type(exc).__name__, diagnostic=diagnostic)
+                    previous = self.jobs.get(job.get('retry_of'), {})
+                    outcome['automatic_retry_pending'] = _retry_text_stage(job, previous, exc)
+                    if _accepted_panels({**job, **outcome}, self.response_folder(job)):
+                        outcome['message'] += ' 번역 전 컷과 대사를 원문에서 확인할 수 있어요.'
             finally:
                 with self.lock:
+                    # Auto runs can retry or queue the next step as soon as they see a terminal status.
+                    job.update(outcome)
                     self.active.discard(job['project_id'])
                     self.persist(job)
 
-        # AutoBooks/StoryStarts already own retries for their steps. Manual text
-        # jobs get one stage retry and one fresh operation, never image retries.
-        if (job['status'] == 'failed' and not job.get('auto_run_id')
-                and job['kind'] not in ('render', 'studio_render')
-                and job.get('error_type') in ('JSONDecodeError', 'IncompleteResponseError')
-                and job.get('automatic_retries', 0) < 2):
+        # Never discard the accepted story to retry its display translation.
+        if job['status'] == 'failed' and job.get('automatic_retry_pending'):
             try:
                 with self.lock:
-                    restart = job.get('automatic_retries', 0) >= 1
+                    restart = job.get('stage') != 'output_translation' and job.get('automatic_retries', 0) >= 1
                     result = self.retry(jid, automatic=True, restart=restart)
                     child = self.get_job(result['job_id'])
                     child['message'] = '응답 오류로 이 요청을 처음부터 한 번 다시 시도합니다.' if restart else '응답 오류가 난 단계만 자동 재시도합니다.'

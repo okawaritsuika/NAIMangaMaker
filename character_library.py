@@ -7,6 +7,8 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from engine.character_references import validate_references
+
 
 FIELDS = ('gender', 'name', 'personality', 'appearance', 'aliases')
 LIMITS = dict(name=200, personality=5000, appearance=5000, alias=200, aliases=30)
@@ -50,6 +52,8 @@ def _load(workbench):
             raise ValueError('캐릭터 저장 항목의 형식을 확인해 주세요. 원본 파일은 보존했습니다.')
         row.setdefault('gender', 'auto')
         if row['gender'] not in ('auto','girl','boy'):raise ValueError('저장된 성별을 확인해 주세요.')
+        if 'references' in row:
+            row['references'] = validate_references(row['references'])
         seen.add(row['id'])
     return data
 
@@ -67,7 +71,8 @@ def _write(workbench, data):
 
 
 def _public(row):
-    return {key: copy.deepcopy(row[key]) for key in ('id', *FIELDS, 'created', 'updated', 'archived', 'revision')}
+    return {key: copy.deepcopy(row[key]) for key in ('id', *FIELDS, 'references', 'created', 'updated', 'archived', 'revision')
+            if key in row}
 
 
 def _listed(data, query=''):
@@ -87,7 +92,7 @@ def public(workbench, query=''):
 
 
 def _validate(payload, previous=None):
-    if not isinstance(payload, dict) or set(payload) - set(('id', *FIELDS)):
+    if not isinstance(payload, dict) or set(payload) - set(('id', *FIELDS, 'references')):
         raise ValueError('캐릭터 이름·성격·외형·별칭 항목을 확인해 주세요.')
     value = {key: copy.deepcopy(previous[key]) if previous else ([] if key == 'aliases' else 'auto' if key == 'gender' else '') for key in FIELDS}
     value.update({key: copy.deepcopy(payload[key]) for key in FIELDS if key in payload})
@@ -111,6 +116,10 @@ def _validate(payload, previous=None):
             cleaned.append(alias)
             seen.add(normalized)
     value['aliases'] = cleaned
+    if 'references' in payload:
+        value['references'] = validate_references(payload['references'])
+    elif previous and 'references' in previous:
+        value['references'] = copy.deepcopy(previous['references'])
     return value
 
 
@@ -136,7 +145,7 @@ def store(workbench, payload):
     if previous and previous['archived']:
         raise ValueError('목록에서 삭제된 프리셋입니다. 새 캐릭터로 저장해 주세요.')
     value = _validate(payload, previous)
-    if previous and all(previous[key] == value[key] for key in FIELDS):
+    if previous and all(previous.get(key) == item for key, item in value.items()):
         return dict(character=_public(previous), characters=_listed(data))
     stamp = _now()
     if previous:

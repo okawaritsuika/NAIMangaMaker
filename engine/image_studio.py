@@ -106,12 +106,10 @@ def with_defaults(workbench, pid, gid, data):
     return dict(prompt=result,source_sha256=source_hash(project,_page(project,gid)))
 
 
-def render(workbench,pid,gid,data,progress=lambda _:None):
-    from .iterative_page_rendering import render_project_page
-    project = workbench.load(pid)
-    page = _page(project,gid)
+def prepare_request(workbench,project,page,data):
+    pid, gid = project['id'], page['id']
     check_source(project,page,data)
-    if set(data)-{'source_sha256','prompt_overrides','image_settings','seed','anlas_confirmed','inpaint'}:
+    if set(data)-{'source_sha256','prompt_overrides','image_settings','seed','anlas_confirmed','inpaint','image_key_id','reference_ticket'}:
         raise ValueError('이미지 편집 요청 항목을 확인해 주세요.')
     if 'prompt_overrides' not in data or not isinstance(data.get('image_settings'),dict):
         raise ValueError('편집한 프롬프트와 이미지 설정이 필요해요.')
@@ -134,7 +132,19 @@ def render(workbench,pid,gid,data,progress=lambda _:None):
         if type(seed) is not int or not 0<=seed<2**32:
             raise ValueError('시드는 0~4294967295 정수여야 해요.')
         request['seed']=seed
+    if 'reference_ticket' in data:
+        request['reference_ticket'] = data['reference_ticket']
+    return request
+
+
+def render(workbench,pid,gid,data,progress=lambda _:None):
+    from .iterative_page_rendering import render_project_page
+    project = workbench.load(pid)
+    page = _page(project,gid)
+    request = prepare_request(workbench,project,page,data)
     if 'inpaint' in data:
+        if 'reference_ticket' in data:
+            raise ValueError('V5 부분 수정은 참조 이미지와 함께 사용할 수 없어요.')
         from .image_inpaint import render
         return render(workbench,pid,gid,request,data['inpaint'],progress)
     return render_project_page(workbench,pid,gid,progress,payload=request)

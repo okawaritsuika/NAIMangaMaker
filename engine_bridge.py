@@ -3,30 +3,24 @@ import copy
 from pathlib import Path
 
 try:
-    from .engine.iterative_comic import Workbench, identity, now, read, save
+    from .engine.iterative_comic import Workbench, identity, now, save
     from .engine.iterative_comic_server import App, validate_job_payload
     from .engine.iterative_autobook import AutoBooks
-    from .engine.iterative_recovery import digest, disk_project
+    from .engine.iterative_recovery import current_session, digest, disk_project
     from .engine.translation_modes import options
 except ImportError:
-    from engine.iterative_comic import Workbench, identity, now, read, save
+    from engine.iterative_comic import Workbench, identity, now, save
     from engine.iterative_comic_server import App, validate_job_payload
     from engine.iterative_autobook import AutoBooks
-    from engine.iterative_recovery import digest, disk_project
+    from engine.iterative_recovery import current_session, digest, disk_project
     from engine.translation_modes import options
 
 
 class StoryStarts(AutoBooks):
     """Create exactly the requested opening cuts in preserved 1–2-cut jobs."""
     def __init__(self, app):
-        self.app, self.runs, self.threads = app, {}, {}
-        for path in (app.workbench.directory / '_starts').glob('s*.json'):
-            run = read(path)
-            if run['status'] == 'running':
-                run.update(status='paused', pause_requested=False,
-                           message='서버가 중단되었어요. 저장된 컷부터 재개할 수 있어요.')
-                self.persist(run)
-            self.runs[run['id']] = run
+        self.app = app
+        self.load_runs('_starts', 's', 'target_panels')
 
     def persist(self, run):
         run['updated'] = now()
@@ -140,5 +134,12 @@ class RemoteApp(App):
 def make_app(key_store, data_dir):
     """Construct without reading/decrypting credentials or contacting any service."""
     wb = Workbench(directory=Path(data_dir), key_provider=lambda: key_store.credential_for('story')[1])
-    wb.image_key_provider = lambda: key_store.credential_for('image')[1]
+    def image_key():
+        session = current_session()
+        key_id = session.job['payload'].get('image_key_id') if session else None
+        if key_id is not None:
+            return key_store.credential_for('image', image_key_id=key_id)[1]
+        return key_store.credential_for('image')[1]
+
+    wb.image_key_provider = image_key
     return RemoteApp(wb)

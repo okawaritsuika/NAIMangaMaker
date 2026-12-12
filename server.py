@@ -10,6 +10,7 @@ from urllib.parse import urlsplit, parse_qs
 from tag_catalog import search as search_tags
 from key_store import KeyStore
 import character_library
+from engine import character_references
 ROOT = Path(getattr(sys, '_MEIPASS', str(Path(__file__).parent)))
 class Server(ThreadingHTTPServer):
     def __init__(self, address, store=None, data_dir=None):
@@ -19,6 +20,7 @@ class Server(ThreadingHTTPServer):
         self.data_dir = Path(data_dir) if data_dir else Path(os.environ['LOCALAPPDATA'])/'NAIMangaMaker'
         self.story_app = None
         self.story_lock = threading.RLock()
+        self.reference_upload_lock = threading.Lock()
     def keys(self):
         with self.store_lock:
             if self.store is None: self.store = KeyStore()
@@ -34,7 +36,16 @@ class Server(ThreadingHTTPServer):
         path=self.data_dir/'workspace.json'
         with self.story_lock:
             draft=json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-            return dict(draft=draft, projects=app.workbench.list_projects(), starts=app.starts.list(), auto=app.auto.list())
+            with app.lock:
+                projects = app.workbench.list_projects()
+                readable = {p['id'] for p in projects}
+                def visible_runs(manager):
+                    # A new story may still be waiting for its first project file.
+                    return [r for r in manager.list() if r['project_id'] in readable or
+                            (r['status'] != 'complete' and
+                             not (app.workbench.folder(r['project_id']) / 'project.json').exists())]
+                return dict(draft=draft, projects=projects, starts=visible_runs(app.starts),
+                            auto=visible_runs(app.auto))
 class Handler(BaseHTTPRequestHandler):
     def reply(self, status, value, mime='application/json; charset=utf-8'):
         payload = value if isinstance(value, bytes) else json.dumps(value, ensure_ascii=False).encode()
@@ -74,6 +85,14 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:return self.reply(500,{'error':'이미지 설정을 읽지 못했습니다.'})
         if self.path == '/characters': return self.reply(200, (ROOT/'web/characters.html').read_bytes(), 'text/html; charset=utf-8')
         if self.path == '/character-library.js': return self.reply(200, (ROOT/'web/character-library.js').read_bytes(), 'text/javascript; charset=utf-8')
+        if self.path == '/character_references.js': return self.reply(200, (ROOT/'web/character_references.js').read_bytes(), 'text/javascript; charset=utf-8')
+        match = re.fullmatch(r'/api/character-references/([0-9a-f]{64})', urlsplit(self.path).path)
+        if match:
+            try:
+                image = character_references.load_image(self.server.stories().workbench.directory, match[1])
+            except (OSError, ValueError):
+                return self.reply(404, {'error':'참조 이미지를 확인할 수 없어요. 다시 등록해 주세요.'})
+            return self.reply(200, image, 'image/png')
         if urlsplit(self.path).path == '/api/characters':
             try:
                 app=self.server.stories()
@@ -114,7 +133,9 @@ class Handler(BaseHTTPRequestHandler):
                 if match:return self.reply(200,app.response(match[1]))
                 if self.path.startswith('/files/'):
                     base=app.workbench.directory.resolve();file=(base/self.path[7:]).resolve()
-                    if file.is_relative_to(base) and file.suffix.lower()=='.png' and file.is_file():return self.reply(200,file.read_bytes(),'image/png')
+                    if (file.is_relative_to(base) and file.suffix.lower()=='.png' and file.is_file()
+                            and not file.is_relative_to(base/'_character_references')):
+                        return self.reply(200,file.read_bytes(),'image/png')
                 return self.reply(404,{'error':'저장된 작업을 찾을 수 없습니다.'})
             except (ValueError,FileNotFoundError,KeyError):return self.reply(400,{'error':'저장된 작업 정보를 확인하지 못했습니다.'})
             except Exception:return self.reply(500,{'error':'작업실을 준비하지 못했습니다. 서버 로그를 확인해 주세요.'})
@@ -128,13 +149,31 @@ class Handler(BaseHTTPRequestHandler):
         if not self.allowed(True): return self.reply(403, {'error':'접근할 수 없습니다.'})
         try:
             length = int(self.headers.get('Content-Length', '0'))
-            limit = (400000 if self.path.startswith('/api/image-styles') else
+            limit = (character_references.MAX_UPLOAD_BYTES if self.path == '/api/character-references' else
+                     400000 if self.path.startswith('/api/image-styles') else
                      6_000_000 if re.fullmatch(r'/api/story/projects/p[0-9a-f]{12}/pages/g[0-9a-f]{12}/studio/render', self.path) else
                      2000000 if self.path.startswith(('/api/story/', '/api/workspace')) else
                      100000 if self.path.startswith(('/api/image-settings', '/api/characters', '/api/prompts/')) else 16384)
             if not 0 <= length <= limit: raise ValueError('요청이 너무 큽니다.')
             data = json.loads(self.rfile.read(length)) if length else {}
             if not isinstance(data, dict): raise ValueError('요청 형식을 확인해 주세요.')
+            if self.path=='/api/character-references' and self.command=='POST':
+                if set(data) != {'image'}:
+                    raise ValueError('참조 이미지 한 장을 선택해 주세요.')
+                with self.server.reference_upload_lock:
+                    try:
+                        image_id = character_references.store_image(self.server.stories().workbench.directory, data['image'])
+                    except OSError:
+                        return self.reply(500, {'error':'참조 이미지 저장 폴더와 디스크 공간을 확인해 주세요.'})
+                return self.reply(200, {'id':image_id})
+            if self.path in ('/api/workspace/draft','/api/story/start','/api/story/auto') or self.path.endswith('/settings'):
+                brief = data.get('brief') if self.path == '/api/story/auto' else data
+                if isinstance(brief, dict) and 'characters' in brief:
+                    if not isinstance(brief['characters'], list) or any(not isinstance(c, dict) for c in brief['characters']):
+                        raise ValueError('인물 설정 형식을 확인해 주세요.')
+                    for actor in brief['characters']:
+                        if 'references' in actor:
+                            actor['references'] = character_references.validate_references(actor['references'])
             if self.path in ('/api/prompts/save','/api/prompts/reset','/api/prompts/preview','/api/prompts/preset','/api/prompts/assign') and self.command=='POST':
                 from engine import prompt_management
                 operation={'/api/prompts/save':prompt_management.save_profile,'/api/prompts/reset':prompt_management.reset_profile,'/api/prompts/preview':prompt_management.preview,'/api/prompts/preset':prompt_management.save_preset,'/api/prompts/assign':prompt_management.assign_preset}[self.path]
@@ -184,8 +223,15 @@ class Handler(BaseHTTPRequestHandler):
                 if match:return self.reply(200,app.job('compose',data,match[1]))
                 match=re.fullmatch(r'/api/story/projects/(p[0-9a-f]{12})/settings',self.path)
                 if match:
-                    self.server.keys().credential_for('story')
-                    return self.reply(200,app.job('settings',data,match[1]))
+                    with app.lock:
+                        local = False
+                        if isinstance(data.get('characters'), list) and any(
+                                isinstance(actor, dict) and 'references' in actor for actor in data['characters']):
+                            _, local = app.workbench.settings_input(app.workbench.load(match[1]), data)
+                        if not local:
+                            self.server.keys().credential_for('story')
+                        job = app.job('settings',data,match[1])
+                    return self.reply(200,job)
                 match=re.fullmatch(r'/api/story/projects/(p[0-9a-f]{12})/expand',self.path)
                 if match:
                     self.server.keys().credential_for('story')
@@ -200,7 +246,7 @@ class Handler(BaseHTTPRequestHandler):
                     from engine import image_studio
                     pid,gid,operation=match.groups()
                     if operation=='render':
-                        self.server.keys().credential_for('image')
+                        self.server.keys().check_image_selection(data.get('image_key_id'))
                         return self.reply(200,app.job('studio_render',data,pid,gid))
                     with app.lock:
                         if operation=='defaults':return self.reply(200,image_studio.with_defaults(app.workbench,pid,gid,data))
@@ -210,23 +256,55 @@ class Handler(BaseHTTPRequestHandler):
                         return self.reply(200,image_studio.get(app.workbench,pid,gid))
                 match=re.fullmatch(r'/api/story/projects/(p[0-9a-f]{12})/pages/(g[0-9a-f]{12})/(render|cost|image-cost)',self.path)
                 if match:
-                    image_key=self.server.keys().credential_for('image')[1]
                     if match[3] in ('cost','image-cost'):
                         from engine.image_cost import assess, subscription
-                        with app.lock:settings=app.workbench.preview_prompt(match[1],match[2])
+                        with app.lock:
+                            settings=app.workbench.preview_prompt(match[1],match[2])
+                            if data.get('retry_job_id'):
+                                old = app.get_job(data['retry_job_id'])
+                                if (old.get('project_id') != match[1] or old.get('target_id') != match[2]
+                                        or old['kind'] not in ('studio_render','render')):
+                                    raise ValueError('재시도할 그림을 확인해 주세요.')
+                                data = dict(old['payload'], is_studio=old['kind']=='studio_render',
+                                            is_inpaint='inpaint' in old['payload']) | {
+                                    k:data[k] for k in ('reference_choices','reference_basis','seed') if k in data}
+                                if not data.get('reference_basis') and data.get('seed') is None:
+                                    folder = app.response_folder(old)
+                                    if folder and (folder/'settings.json').is_file():
+                                        data['seed']=json.loads((folder/'settings.json').read_text(encoding='utf-8'))['seed']
                         from engine.image_preferences import validate
                         override=data.get('image_settings',{})
                         override=validate(override)
                         settings.update({k:override[k] for k in ('width','height','steps','model') if k in override})
-                        return self.reply(200,assess(settings,subscription(image_key)))
+                        key_id,image_key=self.server.keys().credential_for('image',preview=True)
+                        account=subscription(image_key)
+                        from engine.reference_cost import quote
+                        with app.lock:
+                            project=app.workbench.load(match[1])
+                            latest=app.workbench.preview_prompt(match[1],match[2])
+                            for key in ('width','height','steps','model'):
+                                if settings[key]!=override.get(key,latest[key]):
+                                    raise ValueError('그림 설정이 변경됐어요. 비용을 다시 확인해 주세요.')
+                            result=dict(assess(settings,account),image_key_id=key_id)
+                            result['page_number']=next(i for i,p in enumerate(project['pages'],1) if p['id']==match[2])
+                            result=quote(app.workbench,project,match[2],data,image_key,result)
+                        return self.reply(200,result)
+                    self.server.keys().check_image_selection(data.get('image_key_id'))
                     return self.reply(200,app.job('render',data,match[1],match[2]))
                 match=re.fullmatch(r'/api/story/jobs/(j[0-9a-f]{12})/retry',self.path)
                 if match:
                     job=app.get_job(match[1])
                     if job['kind'] not in ('settings','expand','edit_panel','reroll_panel','compose','render','studio_render'):raise ValueError('해당 작업 화면에서 재개해 주세요.')
-                    if job['kind']!='compose':self.server.keys().credential_for('image' if job['kind'] in ('render','studio_render') else 'story')
+                    # A saved image response can finish locally without a credential.
+                    if job['kind'] not in ('compose','render','studio_render'):self.server.keys().credential_for('story')
                     if type(data.get('restart',False)) is not bool:raise ValueError('재시도 방식을 확인해 주세요.')
-                    return self.reply(200,app.retry(match[1],restart=data.get('restart',False)))
+                    retry_options = {}
+                    if job['kind'] in ('render','studio_render') and data.get('image_key_id') is not None:
+                        self.server.keys().check_image_selection(data['image_key_id'])
+                        retry_options = dict(image_key_id=data['image_key_id'],
+                                             reference_ticket=data.get('reference_ticket'), reference_seed=data.get('reference_seed'),
+                                             anlas_confirmed=data.get('anlas_confirmed') is True)
+                    return self.reply(200,app.retry(match[1],restart=data.get('restart',False),**retry_options))
                 if self.path=='/api/story/start':
                     self.server.keys().credential_for('story')
                     data['generation_options']={**data.get('generation_options',{}),'concise_prompts':True}
@@ -234,10 +312,21 @@ class Handler(BaseHTTPRequestHandler):
                 if self.path=='/api/story/auto':
                     self.server.keys().credential_for('story')
                     data.pop('project_id',None)
-                    data['generation_options']={**data.get('generation_options',{}),'concise_prompts':True}
-                    data.setdefault('brief',{})['generation_options']=data['generation_options']
-                    return self.reply(200,app.auto.start(data))
+                    brief=data.setdefault('brief',{})
+                    if not isinstance(brief,dict):
+                        raise ValueError('이야기 설정을 확인해 주세요.')
+                    from engine.translation_modes import options
+                    data['generation_options']=options(data.get('generation_options'),options(brief.get('generation_options')))
+                    data['generation_options']['concise_prompts']=True
+                    brief['generation_options']=data['generation_options']
+                    accounts = self.server.keys().image_fingerprints() if 'reference_approval' in data else ()
+                    return self.reply(200,app.auto.start(data, reference_accounts=accounts))
                 match=re.fullmatch(r'/api/story/(starts|auto)/([as][0-9a-f]{12})/(pause|resume)',self.path)
+                if match and match[1]=='auto' and match[3]=='resume' and data:
+                    if data.get('image_key_id') is not None:
+                        self.server.keys().check_image_selection(data['image_key_id'])
+                    accounts = self.server.keys().image_fingerprints() if 'reference_approval' in data else ()
+                    return self.reply(200,app.auto.resume(match[2],image_request=data, reference_accounts=accounts))
                 if match:return self.reply(200,getattr(getattr(app,match[1]),match[3])(match[2]))
                 return self.reply(404,{'error':'없는 작업입니다.'})
             store = self.server.keys()

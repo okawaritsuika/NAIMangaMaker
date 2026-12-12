@@ -2,7 +2,6 @@
 import copy
 import re
 import hashlib
-import io
 import json
 import urllib.request
 import zipfile
@@ -24,7 +23,8 @@ EXCLUSIONS = 'inset panel, extra panels, empty panel, split panel, zoom layer, d
 TEXT_EXCLUSIONS = 'text, speech bubble, thought bubble, caption, lettering, sound effects'
 # V5 limit per image, across all panels: https://docs.novelai.net/en/image/multiplecharacters/
 MAX_CHARACTER_PROMPTS = 22
-RENDER_VERSION = 'style_first_v4'
+RENDER_VERSION = 'panel_lettering_v5'
+STYLE_FIRST_RENDER_VERSION = 'style_first_v4'
 SINGLE_VIEW_RENDER_VERSION = 'single_view_v3'
 PREVIOUS_RENDER_VERSION = 'panel_background_v2'
 LEGACY_RENDER_VERSION = 'legacy_global_setting_v1'
@@ -146,8 +146,39 @@ def _layout(panels, requested, width, height):
         layout_text_serialization='strict grid wording for the existing five-panel top/bottom rows')
 
 
-def build_settings(project, page, layout='auto', *, render_version=RENDER_VERSION):
-    if render_version not in {RENDER_VERSION, SINGLE_VIEW_RENDER_VERSION, PREVIOUS_RENDER_VERSION, LEGACY_RENDER_VERSION}:
+def _panel_positions(slots):
+    """Name the actual rows behind the coordinate hints, including unequal rows."""
+    rows = {}
+    for index, (x, y, _) in slots.items():
+        rows.setdefault(y, []).append((x, index))
+    labels = {}
+    for row, y in enumerate(sorted(rows)):
+        columns = sorted(rows[y])
+        level = {1: [''], 2: ['top', 'bottom'], 3: ['top', 'middle', 'bottom']}.get(len(rows))
+        vertical = level[row] if level else f'row {row + 1}'
+        for col, (_, index) in enumerate(columns):
+            horizontal = {1: ['full-width'], 2: ['left', 'right'], 3: ['left', 'center', 'right']}[len(columns)][col]
+            labels[index] = f'{vertical} {horizontal} panel'.strip()
+    return labels
+
+
+def _lettering(lines):
+    if not lines:
+        return ''
+    language = 'Korean ' if any(re.search('[가-힣]', line) for line in lines) else ''
+    return (f'. Use horizontal {language}lettering in white speech bubbles, '
+            'clear of faces, in reading order. Text: ' + '\n\n'.join(lines))
+
+
+def project_render_version(project):
+    from .translation_modes import prompt_version
+    return STYLE_FIRST_RENDER_VERSION if prompt_version(project.get('generation_options')) == 'v1' else RENDER_VERSION
+
+
+def build_settings(project, page, layout='auto', *, render_version=None):
+    if render_version is None:
+        render_version = project_render_version(project)
+    if render_version not in {RENDER_VERSION, STYLE_FIRST_RENDER_VERSION, SINGLE_VIEW_RENDER_VERSION, PREVIOUS_RENDER_VERSION, LEGACY_RENDER_VERSION}:
         raise ValueError('Unsupported saved render version')
     panels = _selected(project, page)
     requested = page.get('layout', 'auto') if layout == 'auto' else layout
@@ -172,14 +203,23 @@ def build_settings(project, page, layout='auto', *, render_version=RENDER_VERSIO
         raise ValueError('The preserved reference style boundary is missing')
     style = reference['prompt'].split(separator, 1)[0] + ', color, fully clothed'
     style = style.replace('detailed fantasy background', 'detailed background')
+    default_style = style
     if image_settings is not None and 'style_prompt' in image_settings:
         style = image_settings['style_prompt']
     count = len(panels)
+    directed = render_version == RENDER_VERSION
+    positions = _panel_positions(slots) if directed and count > 1 else {}
+    if directed:
+        words = words.removeprefix(f'comic, {count} panels, ')
+        if style == default_style:
+            finish = ('crisp black ink, screentone, solid shadows' if settings.get('color_mode') == 'monochrome'
+                      else 'color, varied line weight, cinematic lighting, cel shading')
+            style = style.replace(', color,', ', ' + finish + ',')
     structure = (f'2::comic page, exactly {count} ' + ('panel' if count == 1 else 'panels') + ', ' + words + ', clear panel borders::')
-    single_view = count == 1 and render_version in {RENDER_VERSION, SINGLE_VIEW_RENDER_VERSION}
+    single_view = count == 1 and render_version in {RENDER_VERSION, STYLE_FIRST_RENDER_VERSION, SINGLE_VIEW_RENDER_VERSION}
     if single_view:
         structure = '2::single illustration, one continuous scene, undivided composition::'
-    if render_version == RENDER_VERSION:
+    if render_version in {RENDER_VERSION, STYLE_FIRST_RENDER_VERSION}:
         structure = structure.removeprefix('2::').removesuffix('::')
         if count > 1:
             structure += ', multiple views'
@@ -188,12 +228,18 @@ def build_settings(project, page, layout='auto', *, render_version=RENDER_VERSIO
         base = structure + ', ' + style
     if render_version == LEGACY_RENDER_VERSION:
         base += ', ' + str(project.get('setting', ''))
-    if not single_view:
+    if directed and not single_view:
+        base += (', narrow white gutters. Read each row left to right, top to bottom. '
+                 'One shot per panel. Keep recurring characters, costumes and locations consistent')
+    elif not single_view:
         base += (', read left to right within each row, then top to bottom; each character prompt belongs only to its assigned panel; '
              'all people, actions, and props described for a panel share one continuous view inside that panel')
-    silent = not any(panel.get('dialogues_ko') for panel in panels)
+    lines = [line for panel in panels for line in panel.get('dialogues_ko', [])]
+    silent = not lines
     if silent:
         base += ', wordless illustration' if single_view else ', silent comic, wordless visual storytelling'
+    elif directed:
+        base += _lettering(lines)
     negative_base = image_settings.get('negative_prompt', reference['uc']) if image_settings is not None else reference['uc']
     negative = negative_base + ', ' + EXCLUSIONS + (', ' + TEXT_EXCLUSIONS if silent else '')
     positives, negatives, actor_audit = [], [], []
@@ -205,8 +251,11 @@ def build_settings(project, page, layout='auto', *, render_version=RENDER_VERSIO
         camera_text = '2::focus ' + ', '.join(camera[key] for key in ('focus', 'framing', 'angle')) + '::'
         if actorless:
             center = [dict(x=x, y=y)]
-            parts = ['still life, objects and setting only', camera_text, panel['background'], panel['description'],
-                     'one continuous scene' if single_view else f'one continuous view in panel {index + 1}; all visible props stay inside this same panel']
+            parts = ['still life, objects and setting only', camera_text, panel['background'], panel['description']]
+            if positions:
+                parts.insert(0, positions[index])
+            else:
+                parts.append('one continuous scene' if single_view else f'one continuous view in panel {index + 1}; all visible props stay inside this same panel')
             local_negative = TEXT_EXCLUSIONS + ', people, person, human, character'
             positives.append(dict(char_caption=', '.join(parts), centers=center))
             negatives.append(dict(char_caption=local_negative, centers=center))
@@ -229,7 +278,12 @@ def build_settings(project, page, layout='auto', *, render_version=RENDER_VERSIO
             label = str(identity.get('name') or '')
             if re.fullmatch(r'(?:actor[0-9]+|Character [0-9]+)', label):
                 label = ''
-            parts = ([gender] if gender in ('girl', 'boy') else []) + ([label] if label else []) + list(appearance) + [camera_text]
+            tags = [gender] if gender in ('girl', 'boy') else []
+            if directed and tags and appearance[0].strip().lower().split(',')[0] == gender:
+                tags = []
+            parts = tags + ([label] if label else []) + list(appearance) + [camera_text]
+            if positions:
+                parts.insert(0, positions[index])
             if len(visible) == 1:
                 parts.append('solo' if single_view else 'solo, one person in this panel')
             elif len(visible) > 2:
@@ -241,9 +295,12 @@ def build_settings(project, page, layout='auto', *, render_version=RENDER_VERSIO
             parts.extend('holding ' + item for item in held)
             if actor == panel['actor']:
                 parts.append(panel['description'])
-            parts.append('one continuous scene' if single_view else f'one continuous view in panel {index + 1}; any visible props stay inside this same panel')
+            if not directed:
+                parts.append('one continuous scene' if single_view else f'one continuous view in panel {index + 1}; any visible props stay inside this same panel')
             speech = panel.get('dialogues_ko', []) if actor == panel['actor'] else []
-            if speech:
+            if directed and speech:
+                parts.extend('a white speech bubble pointing to this speaker reads ' + json.dumps(s, ensure_ascii=False) for s in speech)
+            elif speech:
                 parts.extend(['speech bubble', *[json.dumps(s, ensure_ascii=False) for s in speech]])
             # Spread all actors inside their panel, retaining the original solo/pair positions.
             cx = x + .64 * ((position + .5) / len(visible) - .5) * zone_width
@@ -303,19 +360,33 @@ def build_settings(project, page, layout='auto', *, render_version=RENDER_VERSIO
         panel_order=[p['id'] for p in panels], layout=dict(**layout_audit, prompt=words, centers=slots),
         actors=actor_audit, n_samples=1, image_calls=1, composited=False,
         reference_style_replacements={'detailed fantasy background': 'detailed background'},
-        model_camera_text_preserved=overrides is None, page_global_text_block=False,
+        model_camera_text_preserved=overrides is None, page_global_text_block=directed and ' Text: ' in settings['prompt'],
         panel_boundaries_enforced=False, semantic_quality_verified=False)
     return settings, audit
 
 
-def render_page(project, page, folder, api_key, progress=None, *, anlas_confirmed=False):
+def _extract_response(archive_path, target):
+    with zipfile.ZipFile(archive_path) as archive:
+        images = [entry for entry in archive.infolist() if entry.filename.lower().endswith('.png')]
+        if len(images) != 1:
+            raise ValueError('Expected exactly one original PNG in the response')
+        data = archive.read(images[0])
+    temporary = target.with_suffix('.png.tmp')
+    temporary.write_bytes(data)
+    temporary.replace(target)
+
+
+def render_page(project, page, folder, api_key, progress=None, *, anlas_confirmed=False, references=None):
     folder = Path(folder).resolve()
     settings_path, audit_path = folder / 'settings.json', folder / 'audit.json'
     image_path, request_path, attempt = folder / 'page.png', folder / 'request.json', folder / 'attempt.json'
     from .image_color import monochrome, finish
     saved_audit = read(audit_path) if audit_path.exists() else None
-    version = saved_audit.get('render_version', LEGACY_RENDER_VERSION) if saved_audit is not None else RENDER_VERSION
+    version = (saved_audit.get('render_version', LEGACY_RENDER_VERSION) if saved_audit is not None
+               else project_render_version(project))
     settings, audit = build_settings(project, page, render_version=version)
+    response_path = folder / 'response.zip'
+    original = folder / 'api.png' if monochrome(settings) else image_path
     folder.mkdir(parents=True, exist_ok=True)
     binding = dict(source_sha256=audit['source_sha256'], settings_sha256=_digest(settings))
     binding_path = folder / 'binding.json'
@@ -325,7 +396,7 @@ def render_page(project, page, folder, api_key, progress=None, *, anlas_confirme
         if read(settings_path) != settings:
             raise ValueError('Saved render settings changed')
         audit = saved_audit
-    elif any(path.exists() for path in (settings_path, audit_path, image_path, request_path, attempt)):
+    elif any(path.exists() for path in (settings_path, audit_path, image_path, request_path, attempt, response_path, original)):
         raise ValueError('Unbound prior output exists; provide a distinct render folder')
     else:
         save(settings_path, settings)
@@ -335,7 +406,9 @@ def render_page(project, page, folder, api_key, progress=None, *, anlas_confirme
         return dict(image=str(image_path), settings=settings, audit=audit,
             settings_path=str(settings_path), audit_path=str(audit_path), request_path=str(request_path),
             reused=reused, composited=False, **verified)
-    if image_path.exists() or (monochrome(settings) and (folder/'api.png').exists()):
+    if response_path.exists() and not original.exists():
+        _extract_response(response_path, original)
+    if image_path.exists() or original.exists():
         verified = finish(folder,settings,request_path) if monochrome(settings) else verify_rendered(image_path, settings, request_path)
         save(attempt, dict(status='complete', original_png_bytes_preserved=True,
                            reused_existing_image=True, **verified))
@@ -344,7 +417,7 @@ def render_page(project, page, folder, api_key, progress=None, *, anlas_confirme
         return result(True, verified)
     if attempt.exists() or request_path.exists():
         raise RuntimeError('An uncertain prior image request exists; automatic retry is disabled')
-    if version != RENDER_VERSION:
+    if version != project_render_version(project):
         raise ValueError('Unrendered legacy settings require a distinct render folder')
     character_count = len(settings['v4_prompt']['caption']['char_captions'])
     if character_count > MAX_CHARACTER_PROMPTS:
@@ -353,25 +426,40 @@ def render_page(project, page, folder, api_key, progress=None, *, anlas_confirme
                          '컷을 여러 페이지로 나누거나 이미지 편집실에서 프롬프트 항목을 줄여 주세요.')
     if not api_key:
         raise ValueError('NovelAI API key is required')
-    save(folder / 'allowance.json', ensure_allowance(api_key, settings=settings, confirmed=anlas_confirmed))
+    allowance = ensure_allowance(api_key, settings=settings, confirmed=anlas_confirmed)
+    body = payload(settings)
+    content_type = 'application/json'
+    if references is not None:
+        if allowance['anlas_status'] != references['base_status']:
+            raise InterruptedError('기본 생성 비용이 바뀌었어요. 비용을 다시 확인해 주세요.')
+        allowance.update(reference_anlas=references['cost'], references=references['items'])
+    if references and references['images']:
+        if anlas_confirmed is not True:
+            raise InterruptedError('참조 사용 전 Anlas 비용을 확인해 주세요.')
+        from .precise_reference import apply_references, encode_request
+        wire = apply_references(body, references['images'])
+        encoded, content_type = encode_request(wire)
+        # The original request remains the verification baseline for PNG metadata.
+        # Keep the separate attachment manifest free of binary image data.
+        save(folder / 'reference_manifest.json', dict(items=references['items'],
+             anlas=references['cost'], parameters={k:v for k,v in wire['parameters'].items()
+             if k.startswith('director_reference_') and k != 'director_reference_images'}))
+    else:
+        encoded = json.dumps(body).encode('utf-8')
+    save(folder / 'allowance.json', allowance)
     with attempt.open('x', encoding='utf-8') as stream:
         json.dump(dict(status='started', automatic_retry=False, at=datetime.now(timezone.utc).isoformat()), stream)
-    body = payload(settings)
     save(request_path, body)
     request = urllib.request.Request('https://image.novelai.net/ai/generate-image',
-        data=json.dumps(body).encode('utf-8'), headers={'Authorization': 'Bearer ' + api_key,
-            'Content-Type': 'application/json', 'Accept': 'application/zip', 'User-Agent': 'PromptServer-IterativeComic/1.0'})
+        data=encoded, headers={'Authorization': 'Bearer ' + api_key,
+            'Content-Type': content_type, 'Accept': 'application/zip', 'User-Agent': 'PromptServer-IterativeComic/1.0'})
     if progress:
         progress(f'{len(page["panel_ids"])}컷을 한 장의 페이지로 생성하고 있습니다.')
     try:
         with urllib.request.urlopen(request, timeout=240) as response:
             raw = response.read()
-        (folder / 'response.zip').write_bytes(raw)
-        with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-            names = [name for name in archive.namelist() if name.lower().endswith('.png')]
-            if len(names) != 1:
-                raise ValueError('Expected exactly one original PNG in the response')
-            (folder/'api.png' if monochrome(settings) else image_path).write_bytes(archive.read(names[0]))
+        response_path.write_bytes(raw)
+        _extract_response(response_path, original)
         verified = finish(folder,settings,request_path) if monochrome(settings) else verify_rendered(image_path, settings, request_path)
         save(attempt, dict(status='complete', original_png_bytes_preserved=True, **verified))
     except Exception as error:

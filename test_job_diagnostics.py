@@ -28,6 +28,13 @@ class FailedWorkbench(DemoWorkbench):
 
 
 class JobDiagnostics(unittest.TestCase):
+    def test_summary_failure_explains_the_phase_without_sharing_content(self):
+        exc = ValueError('private context details')
+        info = diagnose(dict(kind='direct',stage='context_summary',stage_complete=True),exc=exc)
+        self.assertIn('이야기 문맥 요약', info['stage_label'])
+        self.assertIn('기존 컷', failure_message(info,exc))
+        self.assertNotIn('private context details', failure_message(info,exc))
+
     def test_render_metadata_diagnostics_copy_only_safe_root_fields(self):
         for field, expected in (('cfg_rescale', 'cfg_rescale'),
                                 ('v4_prompt.caption.private_fixture_text', 'v4_prompt'),

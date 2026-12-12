@@ -8,11 +8,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .basic_expansion import SYSTEM, configured_key
+from .character_references import validate_references
 from .iterative_json import json_object
 from .probe import generate
 from .story_context import compact_state_context, with_context
 from .iterative_editing import EditMixin
-from .translation_modes import options, english_display, translate_dialogue, dialogue_context, NATURAL_DIALOGUE, concise_instruction
+from .translation_modes import (options, english_display, translate_dialogue, dialogue_context, NATURAL_DIALOGUE,
+                                concise_instruction, prompt_version, project_options)
 
 ROOT = Path(__file__).resolve().parent
 DATA = ROOT / 'iterative_comic_data'
@@ -61,6 +63,11 @@ def text(value):
     return str(value or '').strip()
 
 
+def _writing_characters(rows):
+    """Reference links are local image settings, never writing or translation input."""
+    return [{k: v for k, v in row.items() if k != 'references'} for row in rows]
+
+
 def actorless_panel(panel):
     return (panel.get('actor', ...) is None and isinstance(panel.get('camera'), dict) and
             panel['camera'].get('subjects') == [] and panel.get('dialogues') == [] and
@@ -88,7 +95,20 @@ class Workbench(EditMixin):
     def list_projects(self):
         values = []
         for path in self.directory.glob('p*/project.json'):
-            p = read(path)
+            if not re.fullmatch(r'p[0-9a-f]{12}', path.parent.name):
+                continue
+            try:
+                p = read(path)
+            except (OSError, ValueError):
+                # The library still shows an error row for an unreadable project.
+                continue
+            if (not isinstance(p, dict) or p.get('id') != path.parent.name or
+                    not all(isinstance(p.get(k), str) for k in ('title', 'updated')) or
+                    any(k not in p for k in ('seed_ko', 'direction_ko', 'place_ko', 'characters_ko', 'revision', 'ended')) or
+                    any(not isinstance(p.get(k), list) or
+                        any(not isinstance(row, dict) or 'id' not in row for row in p[k])
+                        for k in ('panels', 'pages'))):
+                continue
             values.append({k: p[k] for k in ('id', 'title', 'updated')})
         return sorted(values, key=lambda p: p['updated'], reverse=True)
 
@@ -122,7 +142,7 @@ class Workbench(EditMixin):
         save(folder / 'input_ko.json', payload)
         return folder
 
-    def call(self, folder, name, task, *, memory='', history='', model='glm-4-6'):
+    def call(self, folder, name, task, *, memory='', history='', model='glm-4-6', generation_options=None):
         req = dict(model=model, temperature=0.75 if model == 'xialong-v1' else 0.25,
                    max_tokens=4096, enable_thinking=False, stream=True,
                    messages=[dict(role='system', content=SYSTEM if model == 'xialong-v1' else 'You are a helpful assistant.'),
@@ -130,16 +150,19 @@ class Workbench(EditMixin):
         if memory or history:
             req = with_context(req, memory=memory, author_note='Perform only the current task. Established facts and accepted story remain authoritative.', story=history)
         from .prompt_management import prepare_request
-        req = prepare_request(self, folder, name, req)
+        req = prepare_request(self, folder, name, req, generation_options=generation_options)
         from .iterative_recovery import run_stage
         return run_stage(self, folder, name, req)
 
-    def english(self, folder, payload):
+    def english(self, folder, payload, generation_options=None):
+        if 'characters' in payload:
+            payload = dict(payload, characters=_writing_characters(payload['characters']))
         if json.dumps(payload, ensure_ascii=False).isascii():
             save(folder / 'input_en.json', payload)
             return copy.deepcopy(payload)
         result = self.call(folder, 'input_translation',
-            'Translate the human-written string values in this JSON into clear English. Preserve names, IDs, keys, arrays, enums and numeric values. Do not create a story, add attributes or turn a state request into an invented action. Empty values stay empty. Return the same JSON structure, English string values only.\n' + json.dumps(payload, ensure_ascii=False))
+            'Translate the human-written string values in this JSON into clear English. Preserve names, IDs, keys, arrays, enums and numeric values. Do not create a story, add attributes or turn a state request into an invented action. Empty values stay empty. Return the same JSON structure, English string values only.\n' + json.dumps(payload, ensure_ascii=False),
+            generation_options=generation_options)
         # Identity and operation controls are not translator-owned.
         for key in ('count', 'position', 'intent', 'dialogue', 'anchor_id'):
             if key in payload:
@@ -148,6 +171,7 @@ class Workbench(EditMixin):
             if len(result.get('characters', [])) != len(payload['characters']):
                 raise ValueError('인물 설정의 번역 수가 맞지 않아요. 원문은 보존했어요.')
             for old, new in zip(payload['characters'], result['characters']):
+                new.pop('references', None)
                 new['id'] = old['id']
                 new['gender'] = old.get('gender', 'auto')
         save(folder / 'input_en.json', result)
@@ -162,24 +186,34 @@ class Workbench(EditMixin):
             raise ValueError('대사 방식을 선택해 주세요.')
         return count, mode
 
-    def characters(self, values, existing=None):
+    def characters(self, values, existing=None, previous=None):
         if not isinstance(values, list):
             raise ValueError('인물 설정은 목록이어야 해요.')
         rows, used = [], set()
         old_ids = set((existing or {}).keys())
+        by_id = {c['id']: c for c in previous or []}
         for index, row in enumerate(values):
             if not isinstance(row, dict):
                 raise ValueError('인물 설정은 객체여야 합니다.')
             gender = row.get('gender', 'auto')
             if gender not in ('auto', 'girl', 'boy'):
                 raise ValueError('성별을 자동·여성·남성 중 선택해 주세요.')
-            if gender == 'auto' and not any(text(row.get(k)) for k in ('name', 'personality', 'appearance')):
-                continue
             actor = row.get('id') or 'actor' + str(index + 1)
-            if not re.fullmatch(r'actor[1-9][0-9]*', actor) or actor in used:
+            if not isinstance(actor, str) or not re.fullmatch(r'actor[1-9][0-9]*', actor):
+                raise ValueError('인물 번호가 중복되거나 잘못되었어요.')
+            old = by_id.get(actor, {})
+            character = dict(id=actor, gender=gender, **{k: text(row.get(k)) for k in ('name', 'personality', 'appearance')})
+            if 'references' in row or 'references' in old:
+                character['references'] = validate_references(row.get('references', old.get('references')))
+            # A reference-only actor survives creation and clearing its last link
+            # in an existing project must not remove the actor from prior panels.
+            if (gender == 'auto' and not any(character[k] for k in ('name', 'personality', 'appearance'))
+                    and not character.get('references') and 'references' not in old):
+                continue
+            if actor in used:
                 raise ValueError('인물 번호가 중복되거나 잘못되었어요.')
             used.add(actor)
-            rows.append(dict(id=actor, gender=gender, **{k: text(row.get(k)) for k in ('name', 'personality', 'appearance')}))
+            rows.append(character)
         if old_ids - used:
             raise ValueError('기존 컷에서 사용하는 인물은 삭제할 수 없어요. 설정은 수정할 수 있어요.')
         return rows
@@ -333,6 +367,8 @@ Input:\n''' + json.dumps(context, ensure_ascii=False)
                     any(not isinstance(a, str) or a not in cast for a in camera['subjects']) or
                     len(set(camera['subjects'])) != len(camera['subjects'])):
                 raise ValueError('화면에 등장하는 인물을 확인해 주세요.')
+            if p['dialogues'] and p['actor'] not in camera['subjects']:
+                raise ValueError('대사를 말하는 인물이 화면에 있어야 해요.')
             states = p.get('visual_states', {})
             for actor in camera['subjects']:
                 state = states.get(actor, {})
@@ -355,10 +391,18 @@ Input:\n''' + json.dumps(context, ensure_ascii=False)
         english_panels = [{k: v for k, v in panel.items()
                            if not k.endswith('_ko') and k not in ('display_language', 'dialogue_language')}
                           for panel in panels]
-        obj = self.call(folder, 'output_translation', NATURAL_DIALOGUE + '\n' + task + json.dumps(dict(title=project.get('title_en', ''), cast=project['cast'] if include_cast else {}, setting=project['setting'], panels=english_panels, dialogue_context=dialogue_context(project, panels)), ensure_ascii=False))
-        rows = obj.get('panels', [])
-        if not isinstance(rows, list) or [p.get('id') for p in rows] != [p['id'] for p in panels]:
+        obj = self.call(folder, 'output_translation', NATURAL_DIALOGUE + '\n' + task + json.dumps(dict(title=project.get('title_en', ''), cast=project['cast'] if include_cast else {}, setting=project['setting'], panels=english_panels, dialogue_context=dialogue_context(project, panels)), ensure_ascii=False),
+                        generation_options=project.get('generation_options'))
+        rows = obj.get('panels') if isinstance(obj, dict) else None
+        if (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)
+                or [p.get('id') for p in rows] != [p['id'] for p in panels]):
             raise ValueError('번역된 컷 순서를 확인하지 못했어요. 영어 원문은 보존했어요.')
+        # Only optional display fields may fall back to English. Dialogue is checked as a batch.
+        from .translation_modes import state_summary
+        def display(value):
+            return value.strip() if isinstance(value, str) else ''
+
+        views = []
         for panel, translated in zip(panels, rows):
             lines = translated.get('dialogues_ko', [])
             if isinstance(lines, str):
@@ -367,19 +411,38 @@ Input:\n''' + json.dumps(context, ensure_ascii=False)
                     lines = decoded if isinstance(decoded, list) else [lines]
                 except json.JSONDecodeError:
                     lines = [lines]
-            if len(lines) != len(panel['dialogues']) or not all(isinstance(s, str) for s in lines):
-                raise ValueError('번역된 대사 수가 달라요. 영어 원문은 보존했어요.')
-            for field in ('description_ko', 'background_ko', 'state_ko'):
-                panel[field] = text(translated.get(field))
-            panel['dialogues_ko'] = lines
-            panel['camera_ko'] = translated.get('camera_ko', {})
-            panel.update(display_language='ko', dialogue_language='ko')
+            if (not isinstance(lines, list) or len(lines) != len(panel['dialogues'])
+                    or any(not isinstance(s, str) or not s.strip() for s in lines)):
+                raise ValueError('번역된 대사 수나 내용이 올바르지 않아요. 영어 원문은 보존했어요.')
+            description = display(translated.get('description_ko'))
+            camera = translated.get('camera_ko')
+            if not isinstance(camera, dict):
+                camera = {}
+            views.append(dict(description_ko=description or panel['description'],
+                background_ko=display(translated.get('background_ko')) or panel['background'],
+                state_ko=display(translated.get('state_ko')) or state_summary(panel),
+                camera_ko={key: display(camera.get(key)) or panel['camera'][key]
+                           for key in ('focus', 'framing', 'angle')},
+                dialogues_ko=lines, display_language='ko' if description else 'en', dialogue_language='ko'))
         if include_cast:
-            project['title'] = text(obj.get('title')) or '새 이야기'
-            project['place_ko'] = project['place_ko'] or text(obj.get('place_ko'))
-            translated_cast = {c['id']: c for c in obj.get('characters_ko', [])}
+            characters = obj.get('characters_ko', [])
+            if (not isinstance(characters, list)
+                    or any(not isinstance(c, dict) or not isinstance(c.get('id'), str) for c in characters)):
+                raise ValueError('번역된 인물 목록을 확인하지 못했어요. 영어 원문은 보존했어요.')
+            translated_cast = {c['id']: c for c in characters}
             provided = {c['id']: c for c in project['characters_ko']}
-            project['characters_ko'] = [provided.get(actor) or translated_cast.get(actor) or dict(id=actor, name=c['name'], personality='', appearance='') for actor, c in project['cast'].items()]
+            cast = []
+            for actor, original in project['cast'].items():
+                translated = translated_cast.get(actor, {})
+                cast.append(provided.get(actor) or dict(id=actor,
+                    name=display(translated.get('name')) or original.get('name') or actor,
+                    personality=display(translated.get('personality')) or original.get('personality', ''),
+                    appearance=display(translated.get('appearance')) or ', '.join(original.get('appearance', []))))
+            project.update(title=display(obj.get('title')) or project.get('title_en') or '새 이야기',
+                place_ko=project.get('place_ko') or display(obj.get('place_ko')) or project.get('setting', ''),
+                characters_ko=cast)
+        for panel, view in zip(panels, views):
+            panel.update(view)
 
     def create(self, payload, progress=lambda _: None):
         generation_options = options(payload.get('generation_options'))
@@ -395,21 +458,40 @@ Input:\n''' + json.dumps(context, ensure_ascii=False)
         pid = session.project_id if session else identity('p')
         folder = self.operation(pid, data)
         progress('입력한 설정을 영어로 옮기고 있어요.')
-        en = self.english(folder, data)
+        en = self.english(folder, data, generation_options)
         auto_cast = payload.get('_auto_prepare_cast') is True and not data['characters']
+        budget = (payload.get('_comic_budget') if payload.get('_auto_prepare_cast') is True
+                  and prompt_version(generation_options) == 'v2' else None)
+        idea = ''
+        if budget:
+            en['comic_budget'] = budget
         if auto_cast:
             progress('이야기 설정에 필요한 최소 인물과 관계를 정리하고 있어요.')
             brief = {key: en.get(key, '') for key in ('seed', 'direction', 'place', 'action_hint', 'state_change')}
-            planned = self.call(folder, 'cast_plan', '''Plan only the minimum stable cast required by this English comic brief. Return JSON {"characters":[{"id":"actor1","name":"English name","personality":"stable personality and any explicitly requested relationship","appearance":"concise complete baseline identity and outfit in English"}]}.
+            if budget:
+                brief['comic_budget'] = budget
+            plan_task = '''Plan only the minimum stable cast required by this English comic brief. Return JSON {"characters":[{"id":"actor1","name":"English name","personality":"stable personality and any explicitly requested relationship","appearance":"concise complete baseline identity and outfit in English"}]}.
 Use as many distinct characters as the brief requires, with stable actor1, actor2, etc IDs. Respect every explicitly requested person count, age, role and relationship, including groups of five or more. If the brief requests two adult friends, register both distinct adults and their friendship even if one is offscreen in the opening shot. Do not replace a requested friend with an anonymous stranger. Invent names or stable visual distinctions only where unspecified. Do not add unnecessary supporting people.
-Write no plot, panels, actions, dialogue, future event or future outcome. A requested temporary prop condition or action belongs to the story/state request, not to a new cast member or permanent identity. Return every name/personality/appearance as a nonempty English string; appearance is one comma-separated string, not an array.
-English brief:\n''' + json.dumps(brief, ensure_ascii=False), model='glm-4-6')
+'''
+            if budget:
+                plan_task += '''Design a short original comic within comic_budget. For each unspecified look, choose a distinct silhouette, hair shape and color, adult age if appropriate, and a simple recognizable outfit with fixed colors. Give each person a concrete motive. Keep actions, expressions and temporary objects out of appearance.
+Add one optional top-level string "story_idea" to the JSON. Pitch an original comic in two short sentences. Open with a character pursuing a specific goal in an unusual situation. What could change the reader's understanding of this opening? Describe that final image concretely. For a sparse topic, find a fresh use for a familiar detail, an unexpected consequence or a small human irony. Keep it drawable with just the registered cast in one location when possible. Prefer visible contrasts over tiny details, written clues or complicated backstory. Respect any supplied plot, tone, relationships and outcome. No panel list or scripted dialogue.'''
+            else:
+                plan_task += 'Write no plot, panels, actions, dialogue, future event or future outcome.'
+            plan_task += ''' A requested temporary prop condition or action belongs to the story/state request, not to a new cast member or permanent identity. Return every name/personality/appearance as a nonempty English string; appearance is one comma-separated string, not an array.
+English brief:\n'''
+            planned = self.call(folder, 'cast_plan', plan_task + json.dumps(brief, ensure_ascii=False),
+                                model='glm-4-6', generation_options=generation_options)
             planned_rows = planned.get('characters') if isinstance(planned, dict) else None
             if (not isinstance(planned_rows, list) or not planned_rows or
                     any(not isinstance(row, dict) or not all(isinstance(row.get(key), str) and row[key].strip()
                             for key in ('id', 'name', 'personality', 'appearance')) for row in planned_rows)):
                 raise ValueError('자동 시작에 필요한 인물 설정을 확인하지 못했어요. 원문은 보존했어요.')
-            en['characters'] = self.characters(planned_rows)
+            en['characters'] = self.characters(_writing_characters(planned_rows))
+            if budget and isinstance(planned.get('story_idea'), str) and len(planned['story_idea']) <= 800:
+                idea = planned['story_idea'].strip()
+                if idea:
+                    en['story_idea'] = idea
             save(folder / 'cast_plan_characters.json', en['characters'])
             save(folder / 'input_en.json', en)
         for character in en['characters']:
@@ -424,7 +506,14 @@ English brief:\n''' + json.dumps(brief, ensure_ascii=False), model='glm-4-6')
             task += '''\nRegister ALL supplied characters in cast using their exact IDs, names, personalities, relationships and appearances, including characters offscreen in these first panels. Add no other cast member, anonymous stranger or unregistered speaking person. An offscreen registered character can appear in a later panel; not every character must appear in every shot.
 Keep each panel's primary actor, described acting person, dialogue speaker and camera.subjects consistent. Any person visibly acting or speaking in a panel must be a registered actor in camera.subjects with their own visual_states. panel.actor owns that panel's dialogue; never attach another person's response to the protagonist. Use a silent panel or a separate shot when a response cannot be assigned to a visible registered speaker. Preserve explicitly requested relationships rather than inventing a stranger for an exchange.'''
         task += concise_instruction(generation_options)
-        raw = self.call(folder, 'story', task, model='xialong-v1')
+        if budget:
+            task += f'\nWrite {count} opening panel(s) for a {budget["target_pages"]}-page comic. Begin in the middle of the interesting situation. Skip preliminary activity, entrances and greetings unless explicitly requested.'
+            if idea:
+                task += '\nBring the opening image of this pitch to life immediately. The user brief takes priority. Pitch: ' + json.dumps(idea, ensure_ascii=False)
+            if mode == 'auto':
+                task += '\nUse a short, specific spoken line early to make the stakes clear unless the image already says it all.'
+            task += '\nLet the reader see what makes this story unusual in the very first panel. Keep the same JSON schema.'
+        raw = self.call(folder, 'story', task, model='xialong-v1', generation_options=generation_options)
         cast = raw.get('cast')
         if not isinstance(cast, dict) or not cast or any(not re.fullmatch(r'actor[1-9][0-9]*', a) for a in cast):
             raise ValueError('인물 설정을 읽을 수 없어요. 응답은 보존했어요.')
@@ -458,6 +547,8 @@ Keep each panel's primary actor, described acting person, dialogue speaker and c
                        direction=en['direction'], direction_ko=data['direction'], setting=en['place'] or text(raw.get('setting')),
                        place_ko=data['place'], cast=cast, characters_ko=data['characters'], panels=[], pages=[],
                        revision=1, updated=now(), ended=bool(raw.get('ended')), operations=[], generation_options=generation_options)
+        if idea:
+            project['story_idea'] = idea
         for p in panels:
             p.update(id=identity('c'), origin=dict(intent='start', position='start', operation=folder.name,
                                                  state_change=text(en.get('state_change'))))
@@ -469,22 +560,30 @@ Keep each panel's primary actor, described acting person, dialogue speaker and c
         self.commit(project)
         return project
 
+    def settings_input(self, project, payload):
+        """Share the text-change check between key preflight and the actual job."""
+        data = dict(direction=text(payload.get('direction')), place=text(payload.get('place')),
+                    characters=self.characters(payload.get('characters', []), project['cast'], project['characters_ko']))
+        previous = [{'gender': 'auto', **row} for row in project['characters_ko']]
+        local = (data['direction'] == project['direction_ko'] and data['place'] == project['place_ko'] and
+                 _writing_characters(data['characters']) == _writing_characters(previous))
+        return data, local
+
     def settings(self, project_id, payload, progress=lambda _: None):
         project = self.load(project_id)
-        generation_options = options(payload.get('generation_options'), options(project.get('generation_options')))
-        data = dict(direction=text(payload.get('direction')), place=text(payload.get('place')),
-                    characters=self.characters(payload.get('characters', []), project['cast']))
+        generation_options = project_options(project, payload.get('generation_options'))
+        data, local = self.settings_input(project, payload)
         folder = self.operation(project_id, dict(operation='settings', **data))
-        # Changing only the display mode does not require retranslating character settings.
-        if (data['direction'] == project['direction_ko'] and data['place'] == project['place_ko'] and
-                data['characters'] == project['characters_ko']):
+        # Local reference and display changes never require a text model call.
+        if local:
             save(folder / 'before.json', project)
             project['generation_options'] = generation_options
+            project['characters_ko'] = data['characters']
             project['revision'] += 1
             self.commit(project)
             return project
         progress('수정한 설정을 영어로 옮기고 있어요.')
-        en = self.english(folder, data)
+        en = self.english(folder, data, generation_options)
         save(folder / 'before.json', project)
         old_ko = {c['id']: c for c in project['characters_ko']}
         new_ko = {c['id']: c for c in data['characters']}
@@ -564,7 +663,7 @@ Keep each panel's primary actor, described acting person, dialogue speaker and c
 
     def expand(self, project_id, payload, progress=lambda _: None):
         project = self.load(project_id)
-        project['generation_options'] = options(payload.get('generation_options'), options(project.get('generation_options')))
+        project['generation_options'] = project_options(project, payload.get('generation_options'))
         count, mode = self.controls(payload, unlimited=True)
         intent, position = payload.get('intent', 'story'), payload.get('position', 'after')
         if intent not in INTENT or position not in ('before', 'after'):
@@ -581,7 +680,7 @@ Keep each panel's primary actor, described acting person, dialogue speaker and c
         if payload.get('_custom_story_profile'):
             save(folder / 'story_profile_override.json', payload['_custom_story_profile'])
         progress('이번 요청을 영어로 옮기고 있어요.')
-        en = self.english(folder, data)
+        en = self.english(folder, data, project['generation_options'])
         prefix, suffix = project['panels'][:at], project['panels'][at:]
         clean = lambda rows: [{k: v for k, v in p.items() if not k.endswith('_ko') and k not in ('display_language', 'dialogue_language')} for p in rows]
         save(folder / 'before.json', project)
@@ -594,7 +693,8 @@ For an ending request, finish through a visible resolution. For an empty suffix,
             task += '\nREFERENCE anchor (show the adjacent action phase on the requested side, from a different angle):\n' + json.dumps(clean([anchor]), ensure_ascii=False)
         task += '\n' + SCHEMA + concise_instruction(project.get('generation_options'))
         progress('NAI가 앞뒤 연결과 새 컷을 만들고 있어요.')
-        raw = self.call(folder, 'story', task, memory=self.facts(project), history=json.dumps(clean(prefix), ensure_ascii=False), model='xialong-v1')
+        raw = self.call(folder, 'story', task, memory=self.facts(project), history=json.dumps(clean(prefix), ensure_ascii=False),
+                        model='xialong-v1', generation_options=project['generation_options'])
         if raw.get('conflict'):
             reason = self.call(folder, 'conflict_translation', 'Translate this conflict into brief Korean. Return {"reason":"Korean"}.\n' + text(raw['conflict']))
             raise ValueError(text(reason.get('reason')) or '고정된 앞뒤 컷과 상태 변화가 충돌해요.')

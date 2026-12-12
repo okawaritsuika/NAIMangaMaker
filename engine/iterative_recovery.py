@@ -232,9 +232,16 @@ def archive_failed_stage(workbench, job, *, automatic=False):
         import zlib
         from .image_color import monochrome
         from .single_page_five import verify_rendered
+        # Inpainting verifies its own source/mask binding and composites the ZIP locally.
+        # A regular render may have stopped between saving the ZIP and extracting its PNG.
+        archive_received = (folder / 'response.zip').is_file()
+        if archive_received and 'inpaint' in job.get('payload', {}):
+            return
         try:
             settings = read(folder / 'settings.json')
             image = folder / ('api.png' if monochrome(settings) else 'page.png')
+            if archive_received and not image.exists():
+                return
             verify_rendered(image, settings, folder / 'request.json')
             return
         except (ValueError, OSError, KeyError, TypeError, AssertionError, EOFError, zlib.error):

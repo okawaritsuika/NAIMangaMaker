@@ -244,6 +244,28 @@ def fit_request(workbench, folder, stage, request):
             fitted['messages'][index]['content'] = _render(original_messages[index], parts)
         return request_bytes(fitted)
 
+    # The director's previous proposals are advisory, not accepted events.
+    # Prefer removing old explanations to rewriting the brief or actual panels.
+    # Keep each decision's instruction and controls, and the last two in full.
+    if stage == 'director':
+        if refresh() <= limit:
+            return fitted
+        for _index, parts in records:
+            for part in parts:
+                value = part['value']
+                if not isinstance(value, dict) or not isinstance(value.get('accepted_story'), list):
+                    continue
+                decisions = value.get('last_decisions')
+                if not isinstance(decisions, list):
+                    continue
+                for decision in decisions[:-2]:
+                    if not isinstance(decision, dict):
+                        continue
+                    decision.pop('editorial', None)
+                    decision.pop('reason_en', None)
+                    if refresh() <= limit:
+                        return fitted
+
     # Historical lists have explicit past/future labels. Current panels and cast
     # lists remain intact, and adjacent future panels stay at the insertion point.
     histories = []
